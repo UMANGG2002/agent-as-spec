@@ -1,0 +1,12 @@
+import * as React from "react";
+import { Avatar as AvatarPrimitive } from "radix-ui";
+import { cn } from "@/lib/utils";
+
+function Avatar({ className, ...props }) {
+  return <AvatarPrimitive.Root data-slot="avatar" className={cn("relative flex size-8 shrink-0 overflow-hidden rounded-full", className)} {...props} />;
+}
+function AvatarFallback({ className, ...props }) {
+  return <AvatarPrimitive.Fallback data-slot="avatar-fallback" className={cn("bg-muted flex size-full items-center justify-center rounded-full text-xs font-medium", className)} {...props} />;
+}
+
+export { Avatar, AvatarFallback };

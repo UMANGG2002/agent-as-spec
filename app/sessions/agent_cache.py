@@ -149,7 +149,10 @@ def build_router_app(tenant_id: str, specs: list[AgentSpec], capabilities: dict[
         model=model if model is not None else _settings.live_model,
         description="Routes to every approved agent spec, each mounted as a sub-agent.",
         instruction=spec_router.RouterInstruction(state, auto_reload=True),
-        tools=[FunctionTool(list_loaded_specs)],
+        # No introspection tool here: this router talks to end users, and a
+        # tool that lists specs, steps and callbacks invites the model to
+        # recite internal wiring. Developers use adk web (agents/spec_test_agent).
+        tools=[],
         sub_agents=agents,
     )
     return App(

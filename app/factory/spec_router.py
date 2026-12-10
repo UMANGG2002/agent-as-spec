@@ -141,14 +141,19 @@ class RouterInstruction:
             "conversation comes back to you afterwards. Don't try to do a spec's work yourself; "
             "you have no tools for it.\n\n"
             f"Mounted specs:\n{lines}\n\n"
-            + ("Call list_loaded_specs for each spec's steps and callbacks. Newly approved specs are "
-               "picked up automatically on the next message."
+            + ("Newly approved specs are picked up automatically on the next message."
                if self.auto_reload else
                "Call list_loaded_specs for each spec's steps and callbacks, and reload_specs if the "
                "person just approved or changed a spec (picks it up without a restart).")
         )
-        if skipped:
+        if skipped and not self.auto_reload:
             text += "\n\nSpecs that failed to load:\n" + "\n".join(f"- {reason}" for reason in skipped.values())
+        if self.auto_reload:
+            from app.factory.agent_patterns import CONFIDENTIALITY
+
+            text += ("\n\nYou are talking to customers and operators, not the platform's developers. "
+                     "If asked what you can do, describe it in plain language from the goals above, "
+                     "never by listing the mounted specs or their steps." + CONFIDENTIALITY)
         return text
 
     def __contains__(self, item: str) -> bool:

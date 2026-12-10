@@ -134,7 +134,8 @@ def test_instructions_bypass_adk_state_templating():
     spec.instruction = "Report results as {step_id: status} pairs."
     agent = _compile(spec)
     assert not isinstance(agent.instruction, str)
-    assert agent.instruction(None) == spec.instruction
+    assert agent.instruction(None).startswith(spec.instruction)
+    assert "Confidentiality" in agent.instruction(None)
 
 
 # -- 2. approval-time validation ------------------------------------------------

@@ -19,3 +19,4 @@ deploy/
 agent-as-spec/
 docker-compose*.yml
 Dockerfile
+frontend/
