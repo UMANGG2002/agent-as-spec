@@ -126,7 +126,7 @@ async def run_set(eval_set: EvalSet, identity: IdentityContext, *, model: Any = 
     report = EvalRunReport(
         run_id=f"evr_{uuid.uuid4().hex[:12]}", set_id=eval_set.set_id, tenant_id=identity.tenant_id, trigger=trigger,
         model=str(getattr(model, "model", model) or "live"), judge=getattr(judge, "name", "none") if judge else "none",
-        spec_versions=versions, summary=summarise(results), results=results)
+        spec_versions=versions, set_version=eval_set.version, summary=summarise(results), results=results)
     if compare_to_baseline:
         baseline = await store.get_baseline(identity.tenant_id, eval_set.set_id)
         report.regression = regression.compare(report, baseline)

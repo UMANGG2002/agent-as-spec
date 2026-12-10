@@ -211,3 +211,40 @@ async def publish_capability(
                  resource_type="capability", resource_id=capability_id, details={"visibility": visibility.value})
     await session.commit()
     return updated
+
+
+@router.delete("/{capability_id}", status_code=204)
+async def delete_capability(
+    capability_id: str,
+    identity: IdentityContext = Depends(get_identity),
+    session: AsyncSession = Depends(_db),
+) -> None:
+    """Remove a connected system this workspace owns. Refused (409) while any
+    non-archived agent still calls one of its tools -- archive or edit those
+    agents first, so removing a system never silently breaks a live agent.
+    Marketplace grants for it are removed with it."""
+    from sqlalchemy import delete, select
+
+    from app.core import audit
+    from app.marketplace.models import CapabilityGrantRow
+    from app.specs.store import AgentSpecRow
+
+    capability = await registry_store.get(session, capability_id)
+    if capability is None or capability.tenant_id != identity.tenant_id:
+        raise HTTPException(status_code=404, detail="capability not found")
+
+    rows = (await session.execute(select(AgentSpecRow).where(
+        AgentSpecRow.tenant_id == identity.tenant_id, AgentSpecRow.status != "archived"))).scalars().all()
+    users = sorted({r.name for r in rows
+                    if any((s or {}).get("capability_id") == capability_id for s in (r.data or {}).get("steps", []))})
+    if users:
+        raise HTTPException(status_code=409, detail=f"{capability.name} is used by {', '.join(users)}. "
+                                                    "Archive those agents or remove its tools from them first.")
+
+    await session.execute(delete(CapabilityGrantRow).where(CapabilityGrantRow.capability_id == capability_id))
+    await session.execute(delete(registry_store.CapabilityRow).where(registry_store.CapabilityRow.id == capability_id))
+    await registry_store.invalidate_catalog(session, identity.tenant_id)
+    audit.record(session, tenant_id=identity.tenant_id, actor=identity.user_id, action="capability.delete",
+                 resource_type="capability", resource_id=capability_id,
+                 details={"name": capability.name, "kind": capability.kind.value, "tools": len(capability.tools)})
+    await session.commit()

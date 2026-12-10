@@ -2,7 +2,8 @@ import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import { toast } from "sonner";
-import { Boxes, Plug, Search, Settings2, Wand2, X } from "lucide-react";
+import { Boxes, Plug, Search, Settings2, Trash2, Wand2, X } from "lucide-react";
+import { confirmDialog } from "@/components/confirm";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -108,6 +109,14 @@ function Systems() {
     await api(`/capabilities/${encodeURIComponent(id)}/publish?visibility=${visibility}`, { method: "POST" });
     qc.invalidateQueries({ queryKey: ["capabilities"] }); qc.invalidateQueries({ queryKey: ["catalog"] }); toast.success("Visibility updated");
   });
+  const [remove] = useAction(async (c) => {
+    const ok = await confirmDialog({ title: `Remove ${c.name}?`, destructive: true, action: "Remove system",
+      description: `Its ${c.tools.length} tools, hosted MCP endpoint and any marketplace access grants are deleted. Agents that use it must be archived or edited first.` });
+    if (!ok) return;
+    await api(`/capabilities/${encodeURIComponent(c.id)}`, { method: "DELETE" });
+    ["capabilities", "catalog", "topology", "overview"].forEach((k) => qc.invalidateQueries({ queryKey: [k] }));
+    toast.success(`${c.name} removed`);
+  });
   const config = cfg && json({ mcpServers: { [cfg.name]: { type: "http", url: `${location.origin}/v1/mcp/${cfg.id}`, headers: { Authorization: "Bearer <your access token>" } } } });
   return (
     <Loaded q={q}>{(caps) => caps.length ? (
@@ -124,7 +133,8 @@ function Systems() {
                   <div className="flex gap-2"><CopyField value={mcp} className="flex-1" /><Button variant="outline" size="sm" onClick={() => setCfg(c)}><Settings2 />Client config</Button></div></div>
                 <div className="flex flex-wrap gap-1">{c.tools.slice(0, 8).map((t) => <Chip key={t.name}>{t.name}</Chip>)}{c.tools.length > 8 && <span className="text-muted-foreground self-center text-xs">+{c.tools.length - 8} more</span>}</div>
                 {mine && <div className="flex items-center gap-3"><span className="text-muted-foreground text-xs">Visibility</span>
-                  <ToggleGroup value={c.visibility} onValueChange={(v) => publish(c.id, v)}><ToggleGroupItem value="private">Private</ToggleGroupItem><ToggleGroupItem value="marketplace">Marketplace</ToggleGroupItem></ToggleGroup></div>}
+                  <ToggleGroup value={c.visibility} onValueChange={(v) => publish(c.id, v)}><ToggleGroupItem value="private">Private</ToggleGroupItem><ToggleGroupItem value="marketplace">Marketplace</ToggleGroupItem></ToggleGroup>
+                  <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-destructive ml-auto" onClick={() => remove(c)}><Trash2 />Remove</Button></div>}
               </CardContent>
             </Card></StaggerItem>);
         })}</Stagger>

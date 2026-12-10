@@ -125,8 +125,29 @@ async def list_sessions(identity: IdentityContext, *, limit: int = 50) -> list[d
             .where(ChatSessionRow.tenant_id == identity.tenant_id, ChatSessionRow.user_id == identity.user_id)
             .order_by(ChatSessionRow.created_at.desc()).limit(min(limit, 200))
         )).scalars().all()
-    return [{"session_id": r.session_id, "spec_id": r.spec_id, "spec_version": r.spec_version,
+    return [{"session_id": r.session_id, "spec_id": r.spec_id, "spec_version": r.spec_version, "title": r.title,
              "created_at": _iso(r.created_at), "last_activity_at": _iso(r.last_activity_at)} for r in rows]
+
+
+def title_from(text: str, limit: int = 60) -> str:
+    """A short conversation title from the first message: first line,
+    whitespace collapsed, cut on a word boundary."""
+    line = " ".join((text or "").strip().splitlines()[0].split()) if (text or "").strip() else ""
+    if len(line) <= limit:
+        return line
+    cut = line[:limit].rsplit(" ", 1)[0]
+    return (cut or line[:limit]).rstrip(",.;:-") + "…"
+
+
+async def rename_session(identity: IdentityContext, session_id: str, title: str) -> dict:
+    await _owned_session(identity, session_id)
+    title = " ".join(title.split())[:120]
+    if not title:
+        raise Rejected(400, "title can't be empty")
+    async with session_scope(tenant_id=identity.tenant_id) as db:
+        chat = await db.get(ChatSessionRow, session_id)
+        chat.title = title
+    return {"session_id": session_id, "title": title}
 
 
 async def _admit(identity: IdentityContext) -> None:
@@ -191,6 +212,8 @@ async def send_message(
         chat = await db.get(ChatSessionRow, session_id)
         if chat is not None:
             chat.last_activity_at = datetime.now(timezone.utc)
+            if not chat.title and text:
+                chat.title = title_from(text)
 
     job: dict[str, Any] = {
         "invocation_id": invocation_id, "session_id": session_id, "tenant_id": identity.tenant_id,

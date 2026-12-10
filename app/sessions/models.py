@@ -31,6 +31,8 @@ class ChatSessionRow(Base):
     spec_id: Mapped[str] = mapped_column(String(64), index=True)
     spec_version: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(16), default="active")
+    # Set from the first message, renameable; None for sessions older than titles.
+    title: Mapped[str | None] = mapped_column(String(120), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     last_activity_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 

@@ -2,7 +2,7 @@ import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import { toast } from "sonner";
-import { ArrowDown, ArrowUp, Bot, Check, ChevronsUpDown, ListChecks, Loader2, Plus, RotateCcw, Rocket, ShieldAlert, Sparkles, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Bot, Check, ChevronsUpDown, ListChecks, Loader2, Plus, Replace, RotateCcw, Rocket, ShieldAlert, Sparkles, Trash2, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,13 +27,13 @@ import { setState, useStore } from "@/lib/store";
 
 const OPS = ["gt", "gte", "lt", "lte", "eq", "ne", "contains", "in", "exists"];
 
-function ToolPicker({ catalog, onPick }) {
+function ToolPicker({ catalog, onPick, trigger }) {
   const [open, setOpen] = React.useState(false);
   const caps = [...new Set(catalog.map((t) => t.capability))];
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button variant="outline" className="text-muted-foreground w-full justify-between border-dashed font-normal"><span className="flex items-center gap-2"><Plus />Add a tool…</span><ChevronsUpDown className="opacity-50" /></Button>
+        {trigger || <Button variant="outline" className="text-muted-foreground w-full justify-between border-dashed font-normal"><span className="flex items-center gap-2"><Plus />Add a tool…</span><ChevronsUpDown className="opacity-50" /></Button>}
       </PopoverTrigger>
       <PopoverContent className="w-[min(640px,calc(100vw-2rem))] p-0" align="start">
         <Command>
@@ -52,6 +52,41 @@ function ToolPicker({ catalog, onPick }) {
         </Command>
       </PopoverContent>
     </Popover>
+  );
+}
+
+function Suggestions({ plan, catalog, current, onApply, onClose }) {
+  const key = (s) => `${s.capability_id}|${s.tool_name}`;
+  const have = new Set(current.map((s) => `${s.capability_id}|${s.tool}`));
+  const [on, setOn] = React.useState(() => new Set(plan.steps.map(key)));
+  const toolOf = (s) => catalog.find((t) => t.capability_id === s.capability_id && t.tool === s.tool_name);
+  const chosen = plan.steps.filter((s) => on.has(key(s)));
+  return (
+    <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} transition={{ duration: 0.3, ease }} className="overflow-hidden">
+      <div className="border-brand/30 bg-brand/5 space-y-3 rounded-lg border p-3">
+        <div className="flex items-center gap-2 text-sm font-medium"><Sparkles className="text-brand size-4" />Planner found {plan.steps.length} tool{plan.steps.length === 1 ? "" : "s"} for this goal
+          <span className="text-muted-foreground font-normal">· untick any you don't want</span></div>
+        <div className="space-y-1.5">{plan.steps.map((s, i) => {
+          const t = toolOf(s), k = key(s), dup = have.has(k);
+          return (
+            <motion.label key={k} initial={{ opacity: 0, x: -6 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: i * 0.04 }}
+              className="bg-background hover:bg-muted/40 flex cursor-pointer items-start gap-3 rounded-md border p-2.5">
+              <Checkbox className="mt-0.5" checked={on.has(k)} onCheckedChange={(v) => setOn((x) => { const n = new Set(x); v ? n.add(k) : n.delete(k); return n; })} />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">{t?.method && <MethodBadge method={t.method} />}<span className="font-mono text-sm font-medium">{s.tool_name}</span>
+                  <span className="text-muted-foreground text-xs">{t?.capability}</span>{dup && <Badge variant="secondary">already added</Badge>}</div>
+                <div className="text-muted-foreground mt-0.5 line-clamp-1 text-xs">{t?.description || s.instruction}</div>
+                {s.rationale && <div className="text-brand mt-1 text-[11px]">Why: {s.rationale}</div>}
+              </div>
+            </motion.label>);
+        })}</div>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" disabled={!chosen.length} onClick={() => onApply(chosen, "replace")}>Use these {chosen.length}</Button>
+          <Button size="sm" variant="outline" disabled={!chosen.length || !current.length} onClick={() => onApply(chosen, "add")}><Plus />Add to current steps</Button>
+          <Button size="sm" variant="ghost" onClick={onClose}>Dismiss</Button>
+        </div>
+      </div>
+    </motion.div>
   );
 }
 
@@ -83,16 +118,25 @@ export default function Builder() {
   const gates = b.steps.filter((s) => s.approval).length + b.rules.length;
   const ready = b.steps.length && b.name.trim() && b.goal.trim();
 
+  const [suggested, setSuggested] = React.useState(null);
   const [draft, drafting] = useAction(async () => {
     if (!b.goal.trim()) throw new Error("Write the goal first.");
-    const plan = await api("/plans", { body: { intent: b.goal } }), catalog = catalogQ.data || [];
-    if (!plan.steps.length) { toast("The planner found no matching tools. Add them by hand."); return; }
-    upd({ steps: plan.steps.filter((s) => s.kind === "tool_call").map((s) => {
-      const t = catalog.find((x) => x.capability_id === s.capability_id && (!s.tool_name || x.tool === s.tool_name)) || {};
-      return { key: uid(), capability_id: s.capability_id, tool: s.tool_name || t.tool || "", mode: "model", args: "{}", instruction: s.instruction, approval: false };
-    }) });
-    toast.success(`Drafted ${plan.steps.length} steps`, { description: "Review them before approving." });
+    const plan = await api("/plans", { body: { intent: b.goal } });
+    const steps = plan.steps.filter((s) => s.kind === "tool_call" && s.tool_name);
+    if (!steps.length) { toast("The planner found no matching tools. Add them by hand."); return; }
+    setSuggested({ ...plan, steps });
   });
+  const applySuggested = (chosen, how) => {
+    const made = chosen.map((s) => ({ key: uid(), capability_id: s.capability_id, tool: s.tool_name, mode: "model", args: "{}",
+      instruction: s.instruction, approval: false, rationale: s.rationale }));
+    upd((x) => {
+      if (how === "replace") return { steps: made };
+      const have = new Set(x.steps.map((st) => `${st.capability_id}|${st.tool}`));
+      return { steps: [...x.steps, ...made.filter((m) => !have.has(`${m.capability_id}|${m.tool}`))] };
+    });
+    setSuggested(null);
+    toast.success(how === "replace" ? `Using ${made.length} planner-picked tools` : "Added the planner's picks", { description: "Edit, reorder or remove any of them below." });
+  };
   const [approve, approving] = useAction(async () => {
     const spec = await api("/agent-specs/approve", { body: builderPayload(b) });
     toast.success(`${spec.name} v${spec.version} approved and live`);
@@ -122,9 +166,10 @@ export default function Builder() {
                 </div>
                 <Field label="Goal"><Textarea className="min-h-20" value={b.goal} placeholder="Answer where-is-my-order questions and cancel orders that have not shipped." onChange={(e) => upd({ goal: e.target.value })} /></Field>
                 <div className="flex flex-wrap items-center gap-3">
-                  <Button variant="secondary" size="sm" onClick={draft} disabled={drafting}>{drafting ? <Loader2 className="animate-spin" /> : <Sparkles />}Draft steps from the goal</Button>
-                  <span className="text-muted-foreground text-xs">The planner binds the best-matching tools; review before approving.</span>
+                  <Button variant="secondary" size="sm" onClick={draft} disabled={drafting}>{drafting ? <Loader2 className="animate-spin" /> : <Sparkles />}{drafting ? "Discovering tools…" : "Let the planner pick tools"}</Button>
+                  <span className="text-muted-foreground text-xs">The planner searches every connected tool and picks the ones this goal needs. You review, then add, swap or remove.</span>
                 </div>
+                <AnimatePresence>{suggested && <Suggestions key={suggested.plan_id} plan={suggested} catalog={catalog} current={b.steps} onApply={applySuggested} onClose={() => setSuggested(null)} />}</AnimatePresence>
               </SectionCard>
 
               <SectionCard n={2} title="Tools" description={`Each agent holds at most ${max} tools.`}
@@ -144,7 +189,11 @@ export default function Builder() {
                             {t?.method && <MethodBadge method={t.method} />}
                             <span className="font-mono text-sm font-medium">{s.tool}</span>
                             <span className="text-muted-foreground text-xs">{t ? t.capability : s.capability_id}</span>
+                            {s.rationale && <Badge variant="brand" className="max-w-56 truncate" title={s.rationale}><Sparkles />planner pick</Badge>}
                             <div className="ml-auto flex items-center gap-1">
+                              <ToolPicker catalog={catalog} trigger={<Button variant="ghost" size="xs"><Replace />Change tool</Button>}
+                                onPick={(nt) => updStep(i, { capability_id: nt.capability_id, tool: nt.tool, instruction: nt.description || nt.tool, rationale: "",
+                                  args: s.mode === "fixed" ? json(skeleton(nt.input_schema)) : "{}" })} />
                               <ToggleGroup value={s.mode} className="h-8" onValueChange={(v) => updStep(i, { mode: v, args: v === "fixed" && (s.args || "{}").trim() === "{}" && t ? json(skeleton(t.input_schema)) : s.args })}>
                                 <ToggleGroupItem value="model" className="px-2.5 text-xs"><Bot />Assistant</ToggleGroupItem>
                                 <ToggleGroupItem value="fixed" className="px-2.5 text-xs"><ListChecks />Runbook</ToggleGroupItem>

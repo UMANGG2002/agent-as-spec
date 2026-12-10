@@ -86,6 +86,18 @@ async def list_sessions(limit: int = Query(50, ge=1, le=200), identity: Identity
     return await manager.list_sessions(identity, limit=limit)
 
 
+class RenameBody(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+
+
+@router.patch("/{session_id}")
+async def rename_session(session_id: str, body: RenameBody, identity: IdentityContext = Depends(get_identity)) -> dict:
+    try:
+        return await manager.rename_session(identity, session_id, body.title)
+    except (manager.NotFound, manager.Rejected) as exc:
+        raise _http(exc) from exc
+
+
 @router.post("/{session_id}/messages", status_code=202)
 async def send_message(
     session_id: str,

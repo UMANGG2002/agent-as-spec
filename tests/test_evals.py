@@ -243,7 +243,12 @@ def test_redaction_removes_pii_and_secrets():
 async def test_sets_are_tenant_isolated_and_versioned(spec):
     s = EvalSet(set_id="g", tenant_id=TENANT, name="g", cases=[_case(spec)])
     await store.save_set(s)
-    assert (await store.save_set(s)).version == 2
+    assert (await store.save_set(s)).version == 1  # identical cases: no empty version
+    s.cases[0] = s.cases[0].model_copy(update={"messages": ["changed"]})
+    assert (await store.save_set(s, note="edit")).version == 2
+    versions = await store.list_versions(TENANT, "g")
+    assert [(v["version"], v["changes"]["modified"]) for v in versions] == [(2, ["c1"]), (1, [])]
+    assert (await store.get_set(TENANT, "g", 1)).cases[0].messages != ["changed"]
     assert await store.get_set("other-tenant", "g") is None
     assert [x["set_id"] for x in await store.list_sets(TENANT)] == ["g"]
     assert await store.list_sets("other-tenant") == []

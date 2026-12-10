@@ -70,6 +70,8 @@ class EvalSet(BaseModel):
     kind: Literal["golden", "synthetic", "mixed"] = "golden"
     cases: list[EvalCase] = Field(default_factory=list)
     version: int = 1
+    # The agent this dataset belongs to (None = workspace/router-level set).
+    spec_id: str | None = None
 
 
 class MetricResult(BaseModel):
@@ -158,6 +160,7 @@ class EvalRunReport(BaseModel):
     model: str = ""
     judge: str = ""
     spec_versions: dict[str, int] = Field(default_factory=dict)
+    set_version: int = 0  # which dataset version this run used
     summary: RunSummary = Field(default_factory=RunSummary)
     results: list[CaseResult] = Field(default_factory=list)
     regression: Regression | None = None

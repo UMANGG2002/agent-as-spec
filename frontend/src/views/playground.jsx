@@ -2,7 +2,7 @@ import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import { toast } from "sonner";
-import { ArrowUp, Bot, Check, ChevronRight, CircleAlert, FlaskConical, Loader2, MessageSquarePlus, ShieldAlert, Sparkles, Square, Waypoints, Wrench, X } from "lucide-react";
+import { ArrowUp, Bot, Check, Pencil, ChevronRight, CircleAlert, FlaskConical, Loader2, MessageSquarePlus, ShieldAlert, Sparkles, Square, Waypoints, Wrench, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -192,6 +192,35 @@ function Trace({ topo, target, trace }) {
   );
 }
 
+function ConvItem({ s, on, agent, onOpen, onRename }) {
+  const [editing, setEditing] = React.useState(false);
+  const [val, setVal] = React.useState(s.title || "");
+  const save = () => { setEditing(false); const t = val.trim(); if (t && t !== s.title) onRename(t); };
+  return (
+    <div className={cn("group relative rounded-md transition-colors", !on && "hover:bg-muted/60")}>
+      {on && <motion.span layoutId="conv-active" className="bg-accent absolute inset-0 rounded-md" transition={{ type: "spring", bounce: 0.15, duration: 0.4 }} />}
+      {editing ? (
+        <form className="relative p-1.5" onSubmit={(e) => { e.preventDefault(); save(); }}>
+          <input autoFocus value={val} maxLength={120} onChange={(e) => setVal(e.target.value)} onBlur={save}
+            onKeyDown={(e) => e.key === "Escape" && (setVal(s.title || ""), setEditing(false))}
+            className="bg-background focus-visible:ring-ring/50 w-full rounded border px-2 py-1 text-sm outline-none focus-visible:ring-2" />
+        </form>
+      ) : (
+        <button onClick={onOpen} className="relative w-full px-3 py-2 pr-8 text-left">
+          <div className="truncate text-sm font-medium">{s.title || agent}</div>
+          <div className="text-muted-foreground truncate text-[11px]">{s.title ? `${agent} · ` : ""}{ago(s.last_activity_at)}</div>
+        </button>
+      )}
+      {!editing && (
+        <button aria-label="Rename conversation" onClick={() => { setVal(s.title || ""); setEditing(true); }}
+          className="text-muted-foreground hover:text-foreground absolute top-2 right-2 rounded p-1 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100">
+          <Pencil className="size-3.5" />
+        </button>
+      )}
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------ the view */
 export default function Playground() {
   const { demo } = useSession();
@@ -341,7 +370,16 @@ export default function Playground() {
     if (!sidRef.current) { const id = await start(target); if (!id) return; }
     dispatch({ type: "bubble", author: "user", who: "you", user: true, text: t });
     stick.current = true;
+    { const cur_ = (qc.getQueryData(["sessions"]) || []).find((x) => x.session_id === sidRef.current);
+      if (cur_ && !cur_.title) setTitle(sidRef.current, t.split("\n")[0].replace(/\s+/g, " ").slice(0, 60)); }
     await post({ text: t, stream_tokens: stream });
+  };
+  const setTitle = (id, title) => qc.setQueryData(["sessions"], (old) => (old || []).map((x) => (x.session_id === id ? { ...x, title } : x)));
+  const rename = async (id, title) => {
+    const prev = sessions.find((x) => x.session_id === id)?.title;
+    setTitle(id, title);
+    try { await api(`/v1/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: { title } }); }
+    catch (e) { setTitle(id, prev); toast.error(e.message); }
   };
   const decide = async (id, ok) => { if (invRef.current) return; dispatch({ type: "decided", id, ok }); await post({ confirmations: [{ function_call_id: id, confirmed: ok }] }); };
   const cancel = async () => {
@@ -374,13 +412,8 @@ export default function Playground() {
           <div className="text-muted-foreground px-4 pt-3 pb-1 text-[11px] font-medium tracking-wide uppercase">Recent</div>
           <ScrollArea className="min-h-0 flex-1"><div className="space-y-0.5 p-2">
             {sessions.length ? sessions.map((s) => {
-              const on = s.session_id === sid;
-              return (
-                <button key={s.session_id} onClick={() => setState({ sid: s.session_id })} className={cn("relative w-full rounded-md px-3 py-2 text-left transition-colors", !on && "hover:bg-muted/60")}>
-                  {on && <motion.span layoutId="conv-active" className="bg-accent absolute inset-0 rounded-md" transition={{ type: "spring", bounce: 0.15, duration: 0.4 }} />}
-                  <div className="relative truncate text-sm font-medium">{s.spec_id === ROUTER ? "Router" : nameOf(s.spec_id)}</div>
-                  <div className="text-muted-foreground relative font-mono text-[11px]">{ago(s.last_activity_at)} · {s.session_id.slice(-6)}</div>
-                </button>);
+              const agent = s.spec_id === ROUTER ? "Router" : nameOf(s.spec_id);
+              return <ConvItem key={s.session_id} s={s} on={s.session_id === sid} agent={agent} onOpen={() => setState({ sid: s.session_id })} onRename={(t) => rename(s.session_id, t)} />;
             }) : <div className="text-muted-foreground p-3 text-xs">No conversations yet.</div>}
           </div></ScrollArea>
         </aside>
@@ -389,7 +422,8 @@ export default function Playground() {
         <section className="flex min-w-0 flex-1 flex-col">
           <div className="flex h-14 items-center gap-2 border-b px-4">
             <div className="bg-brand/12 text-brand grid size-7 place-items-center rounded-md">{target === ROUTER ? <Waypoints className="size-4" /> : <Bot className="size-4" />}</div>
-            <span className="truncate font-medium">{sid ? title : "New conversation"}</span>
+            <span className="truncate font-medium">{sid ? (cur?.title || title) : "New conversation"}</span>
+            {sid && cur?.title && <span className="text-muted-foreground hidden truncate text-xs sm:inline">· {title}</span>}
             <AnimatePresence>{status && (
               <motion.span initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.8 }}>
                 <Badge variant={status[1]}>{status[1] === "info" && <Loader2 className="animate-spin" />}{status[0]}</Badge>

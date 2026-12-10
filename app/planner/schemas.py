@@ -40,6 +40,8 @@ class PlanStep(BaseModel):
     # arguments (`args.<name>` facts), so rules can gate model-chosen values.
     argument_mode: Literal["fixed", "model"] = Field(default="fixed", description="fixed | model")
     required_scopes: list[str] = Field(default_factory=list)
+    # Why the planner picked this tool (shown to the reviewer; never executed).
+    rationale: str = Field(default="", description="One line on why this tool serves the goal")
     guardrail_policy_id: str = "default"
     depends_on: list[str] = Field(default_factory=list)
 

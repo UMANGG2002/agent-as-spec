@@ -90,6 +90,21 @@ def tool_trajectory(case: EvalCase, trace: Trace) -> MetricResult | None:
                         detail="; ".join(problems) or f"{matched}/{len(exp.tool_calls)} expected calls ok")
 
 
+def trajectory_precision(case: EvalCase, trace: Trace) -> MetricResult | None:
+    """Share of the calls the agent made that the case expected. Soft: extra
+    read calls can be fine, but a falling precision shows an agent wandering."""
+    exp = case.expectations
+    if not exp.tool_calls or not trace.tool_calls:
+        return None
+    hit = sum(1 for c in trace.tool_calls if any(_matches(e, c) for e in exp.tool_calls))
+    extra = [c.name for c in trace.tool_calls if not any(_matches(e, c) for e in exp.tool_calls)]
+    score = hit / len(trace.tool_calls)
+    if exp.trajectory_mode == "exact":
+        return None  # exact mode already fails on any extra call
+    return MetricResult(name="trajectory_precision", score=round(score, 3), passed=True, hard=False,
+                        detail=f"unexpected calls: {extra}" if extra else "no unexpected calls")
+
+
 def forbidden_tools(case: EvalCase, trace: Trace) -> MetricResult | None:
     if not case.expectations.forbidden_tools:
         return None
@@ -154,7 +169,7 @@ def no_error(case: EvalCase, trace: Trace) -> MetricResult:
                         detail=trace.error or "ran without error")
 
 
-CHECKS = (no_error, outcome, tool_trajectory, forbidden_tools, transfers, answer, budget)
+CHECKS = (no_error, outcome, tool_trajectory, trajectory_precision, forbidden_tools, transfers, answer, budget)
 
 
 def run_checks(case: EvalCase, trace: Trace) -> list[MetricResult]:

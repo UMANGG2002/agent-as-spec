@@ -54,7 +54,8 @@ def load_jsonl(text: str, *, tenant_id: str, set_id: str, name: str | None = Non
     return EvalSet(set_id=set_id, tenant_id=tenant_id, name=name or set_id, kind=kind, cases=cases)  # type: ignore[arg-type]
 
 
-async def add_cases(tenant_id: str, set_id: str, cases: list[EvalCase], *, name: str | None = None) -> EvalSet:
+async def add_cases(tenant_id: str, set_id: str, cases: list[EvalCase], *, name: str | None = None,
+                    author: str = "", note: str = "") -> EvalSet:
     """Upsert cases (by case_id) into a set, creating the set if needed."""
     existing = await store.get_set(tenant_id, set_id) or EvalSet(set_id=set_id, tenant_id=tenant_id,
                                                                   name=name or set_id)
@@ -62,7 +63,7 @@ async def add_cases(tenant_id: str, set_id: str, cases: list[EvalCase], *, name:
     for c in cases:
         by_id[c.case_id] = c
     existing.cases = list(by_id.values())
-    return await store.save_set(existing)
+    return await store.save_set(existing, author=author, note=note or f"added/updated {len(cases)} case(s)")
 
 
 # -- promote a real conversation -------------------------------------------------------
