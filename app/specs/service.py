@@ -49,6 +49,7 @@ async def approve_plan(
     guardrail_policy_id: str = "default",
     author_notes: str = "",
     runtime: AgentRuntimeConfig | None = None,
+    polish: bool = True,
 ) -> AgentSpec:
     """Graduate a reviewed `ExecutionPlan` into a named, versioned
     `AgentSpec`. Re-approving the same `name` bumps `version` in place
@@ -75,6 +76,12 @@ async def approve_plan(
     session.info.setdefault("tenant_id", identity.tenant_id)  # RLS scope if no request context
     runtime = runtime or AgentRuntimeConfig()
     agent_patterns.validate_runtime_config(plan.steps, runtime)
+    from app.config import settings
+
+    tool_steps = [s for s in plan.steps if s.kind != StepKind.HUMAN_APPROVAL]
+    if len(tool_steps) > settings.max_tools_per_agent:
+        raise ValueError(f"{len(tool_steps)} tool steps is more than one agent may hold "
+                         f"({settings.max_tools_per_agent}); split it into several agents under the router")
 
     existing = await specs_store.find_by_name(identity.tenant_id, name, session=session)
     version = (existing.version if existing else 0) + 1
@@ -103,7 +110,8 @@ async def approve_plan(
     tool_policy.validate_tool_policy(runtime.tool_policy, plan.steps, snapshots)
 
     mechanical_instruction = build_spec_instruction(plan.goal, plan.steps, snapshots)
-    instruction = await polish_spec_instruction(mechanical_instruction, plan.steps, author_notes=author_notes)
+    instruction = (await polish_spec_instruction(mechanical_instruction, plan.steps, author_notes=author_notes)
+                   if polish else mechanical_instruction)
 
     spec = AgentSpec(
         spec_id=spec_id,
@@ -164,6 +172,11 @@ def _validate_step_calls(plan: ExecutionPlan, snapshots: dict) -> None:
             available = [t.name for t in capability.tools]
             raise ValueError(f"step '{step.step_id}': capability '{capability.name}' has no tool '{tool_name}' (available: {available})")
         schema = tool.input_schema or {}
+        if step.argument_mode == "model":
+            unknown = sorted(set(step.arguments) - set((schema.get("properties") or {})))
+            if unknown and schema.get("properties"):
+                raise ValueError(f"step '{step.step_id}' pins arguments the tool doesn't have: {unknown}")
+            continue
         if not schema.get("properties") and not schema.get("required"):
             continue
         args = dict(step.arguments) if step.arguments else {"instruction": step.instruction}

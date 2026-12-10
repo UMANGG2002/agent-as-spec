@@ -83,6 +83,11 @@ class EvalSampleRow(Base):
 async def save_set(eval_set: EvalSet) -> EvalSet:
     async with session_scope(tenant_id=eval_set.tenant_id) as db:
         row = await db.get(EvalSetRow, eval_set.set_id)
+        if row is not None and row.tenant_id != eval_set.tenant_id:
+            # set_id is the primary key on its own: without this check a second
+            # tenant saving a set with the same id overwrote the first tenant's
+            # set (SQLite) or failed on the hidden row (Postgres with RLS).
+            raise ValueError(f"eval set id '{eval_set.set_id}' is already taken; choose another id")
         if row is None:
             db.add(EvalSetRow(set_id=eval_set.set_id, tenant_id=eval_set.tenant_id, name=eval_set.name,
                               kind=eval_set.kind, version=eval_set.version, data=eval_set.model_dump(mode="json")))

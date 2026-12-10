@@ -34,6 +34,10 @@ except ImportError:  # pragma: no cover
     _FASTMCP_AVAILABLE = False
 
 
+HTTP_METHODS = ("get", "post", "put", "patch", "delete")
+MAX_SPEC_BYTES = 5_000_000
+
+
 def capability_from_openapi(
     spec: dict[str, Any],
     *,
@@ -45,18 +49,28 @@ def capability_from_openapi(
     required_scopes: list[str] | None = None,
     visibility: Visibility = Visibility.PRIVATE,
 ) -> Capability:
+    """One tool per operation. `$ref`s are resolved, a JSON object body is
+    flattened into top-level arguments (what a model fills in best), and
+    each tool records how to rebuild the real HTTP request (`ToolSchema.http`)."""
     tools = []
-    for path, operations in spec.get("paths", {}).items():
-        for method, op in operations.items():
-            if method.upper() not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+    for path, item in spec.get("paths", {}).items():
+        shared_params = item.get("parameters", [])
+        for method, op in item.items():
+            if method.lower() not in HTTP_METHODS or not isinstance(op, dict):
                 continue
             operation_id = op.get("operationId") or f"{method}_{path}".replace("/", "_").strip("_")
-            params_schema = _params_to_json_schema(op.get("parameters", []), op.get("requestBody"))
+            input_schema, http = _operation_schema(spec, method, path, shared_params + op.get("parameters", []),
+                                                   op.get("requestBody"))
+            summary = op.get("summary") or ""
+            detail = op.get("description") or ""
+            description = summary if not detail or detail == summary else f"{summary}. {detail}" if summary else detail
             tools.append(
                 ToolSchema(
                     name=operation_id,
-                    description=op.get("summary") or op.get("description") or f"{method.upper()} {path}",
-                    input_schema=params_schema,
+                    description=(description or f"{method.upper()} {path}")[:1000],
+                    input_schema=input_schema,
+                    idempotent=method.lower() == "get",
+                    http=http,
                 )
             )
 
@@ -65,15 +79,146 @@ def capability_from_openapi(
         tenant_id=tenant_id,
         kind=CapabilityKind.OPENAPI,
         name=name,
-        description=spec.get("info", {}).get("description", ""),
+        description=spec.get("info", {}).get("description", "") or spec.get("info", {}).get("title", ""),
         tools=tools,
         required_scopes=required_scopes or [],
         visibility=visibility,
-        endpoint_ref=EndpointRef(openapi_base_url=base_url),
+        endpoint_ref=EndpointRef(openapi_base_url=base_url.rstrip("/")),
         auth_header_name=auth_header_name,
         vault_entry_id=vault_entry_id,
         pricing_hint=None,
     )
+
+
+def _resolve(spec: dict[str, Any], node: Any, depth: int = 0) -> Any:
+    """Inline local `$ref`s (bounded depth, so recursive schemas stop)."""
+    if depth > 8:
+        return {}
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/"):
+            target: Any = spec
+            for part in ref[2:].split("/"):
+                target = target.get(part, {}) if isinstance(target, dict) else {}
+            return _resolve(spec, target, depth + 1)
+        return {k: _resolve(spec, v, depth + 1) for k, v in node.items() if k not in ("title",)}
+    if isinstance(node, list):
+        return [_resolve(spec, v, depth + 1) for v in node]
+    return node
+
+
+def _operation_schema(spec: dict[str, Any], method: str, path: str, parameters: list,
+                      request_body: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    where: dict[str, str] = {}
+    for raw in parameters:
+        param = _resolve(spec, raw)
+        if not isinstance(param, dict) or param.get("in") not in ("path", "query", "header"):
+            continue
+        schema = dict(param.get("schema") or {"type": "string"})
+        if param.get("description"):
+            schema["description"] = param["description"]
+        properties[param["name"]] = schema
+        where[param["name"]] = param["in"]
+        if param.get("required") or param["in"] == "path":
+            required.append(param["name"])
+    http: dict[str, Any] = {"method": method.upper(), "path": path, "params": where, "body": [], "body_arg": None}
+    body_schema = None
+    if request_body:
+        body = _resolve(spec, request_body)
+        body_schema = (body.get("content", {}).get("application/json") or {}).get("schema")
+        if body_schema is not None and body.get("required"):
+            body_required = True
+        else:
+            body_required = False
+    if body_schema:
+        fields = body_schema.get("properties") if body_schema.get("type", "object") == "object" else None
+        if fields and not set(fields) & set(properties):
+            properties.update(fields)
+            required += [f for f in body_schema.get("required", []) if f in fields]
+            http["body"] = list(fields)
+        else:
+            properties["body"] = body_schema
+            http["body_arg"] = "body"
+            if body_required:
+                required.append("body")
+    return {"type": "object", "properties": properties, "required": required}, http
+
+
+def build_request(http: dict[str, Any], args: dict[str, Any]) -> tuple[str, str, dict, dict, Any]:
+    """(method, path, query, headers, json body) for one call. Arguments the
+    spec doesn't declare are still sent -- in the query string for GET and
+    DELETE, in the body otherwise -- so loosely specified APIs keep working."""
+    from urllib.parse import quote
+
+    method, path = http["method"], http["path"]
+    query, headers, body = {}, {}, {}
+    for key, value in args.items():
+        place = http["params"].get(key)
+        if place == "path":
+            path = path.replace("{" + key + "}", quote(str(value), safe=""))
+        elif place == "query":
+            if value is not None:
+                query[key] = value
+        elif place == "header":
+            headers[key] = str(value)
+        elif key == http.get("body_arg"):
+            body = value
+        elif key in http.get("body", []) or method not in ("GET", "DELETE"):
+            if isinstance(body, dict):
+                body[key] = value
+        elif value is not None:
+            query[key] = value
+    if "{" in path:
+        missing = [p for p, w in http["params"].items() if w == "path" and "{" + p + "}" in path]
+        raise ValueError(f"missing path argument(s): {', '.join(missing)}")
+    json_body = body if (body or method in ("POST", "PUT", "PATCH")) and method not in ("GET", "DELETE") else None
+    return method, path, query, headers, json_body
+
+
+def parse_spec_text(text: str) -> dict[str, Any]:
+    import json
+
+    try:
+        spec = json.loads(text)
+    except json.JSONDecodeError:
+        import yaml
+
+        spec = yaml.safe_load(text)
+    if not isinstance(spec, dict) or "paths" not in spec:
+        raise ValueError("not an OpenAPI document (it has no 'paths')")
+    if "swagger" in spec:
+        raise ValueError("Swagger 2.0 is not supported; convert it to OpenAPI 3")
+    return spec
+
+
+async def fetch_spec(url: str) -> dict[str, Any]:
+    """Download a spec through the SSRF-guarded shared client."""
+    from app.core import http as http_core
+
+    await http_core.check_url(url)
+    resp = await http_core.client().get(url, headers={"Accept": "application/json, application/yaml, */*"})
+    if resp.is_redirect:
+        raise ValueError(f"the spec URL redirects to {resp.headers.get('location')}; use that URL")
+    resp.raise_for_status()
+    if len(resp.content) > MAX_SPEC_BYTES:
+        raise ValueError("the spec is larger than 5 MB")
+    return parse_spec_text(resp.text)
+
+
+def base_url_for(spec: dict[str, Any], spec_url: str | None) -> str | None:
+    """The API's address from the spec's first `servers` entry, resolved
+    against where the spec was downloaded from."""
+    from urllib.parse import urljoin
+
+    servers = spec.get("servers") or []
+    server = servers[0].get("url", "") if servers and isinstance(servers[0], dict) else ""
+    if server.startswith(("http://", "https://")):
+        return server.rstrip("/")
+    if spec_url:
+        return urljoin(spec_url, server or "/").rstrip("/")
+    return None
 
 
 def build_toolset(capability: Capability, spec: dict[str, Any], *, bearer_token: str | None = None):

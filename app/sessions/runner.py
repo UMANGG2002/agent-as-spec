@@ -59,9 +59,14 @@ model_override: Any = None
 if os.environ.get("SCRIPTED_MODEL_FOR_TESTS") == "1" and not settings.is_production_like:
     # Multi-process smoke tests without a reachable model gateway. Ignored
     # in staging/production.
-    from app.testing.scripted_llm import ScriptedToolCallingLlm
+    if settings.demo_enabled:
+        # The demo's offline model: routes by intent and runs the car advisor
+        # end to end without a key (app/demo/brain.py).
+        from app.demo.brain import DemoBrainLlm as _Scripted
+    else:
+        from app.testing.scripted_llm import ScriptedToolCallingLlm as _Scripted
 
-    model_override = ScriptedToolCallingLlm(
+    model_override = _Scripted(
         transfer_to=[x for x in os.environ.get("SCRIPTED_MODEL_TRANSFER_TO", "").split(",") if x])
 
 
@@ -144,7 +149,10 @@ async def _defer(job: dict, why: str) -> None:
     logger.debug("deferring %s (%s) by %.2fs", job["invocation_id"], why, delay)
     if settings.runner_mode == "inline":
         await asyncio.sleep(delay)
-        asyncio.get_running_loop().create_task(run_inline(job))
+        if settings.inline_await:
+            await run_inline(job)
+        else:
+            asyncio.get_running_loop().create_task(run_inline(job))
     else:
         await queue.enqueue(job, not_before=time.time() + delay)
 

@@ -192,17 +192,46 @@ async def _dispatch(capability: Capability, tool_name: str, args: dict[str, Any]
         # tools and disconnected on every single call).
         return await mcp_pool.call_tool(capability, tool_name, args)
 
+    if capability.kind == CapabilityKind.KNOWLEDGE:
+        # In-process: the owner's documents, searched under the owner's RLS scope.
+        from app.knowledge import capability as kb
+
+        return await kb.run_tool(capability, tool_name, args)
+
     if capability.kind == CapabilityKind.OPENAPI:
         from app.core import http as http_core
 
         base_url = (capability.endpoint_ref.openapi_base_url or "").rstrip("/")
         await http_core.check_url(base_url)
         headers = {capability.auth_header_name or "Authorization": f"Bearer {bearer_token}"}
-        # The operationId names the tool; a fuller adapter keeps the parsed
-        # method+path mapping from openapi_adapter.py.
-        resp = await http_core.client().post(f"{base_url}/{tool_name}", json=args, headers=headers)
+        if capability.vault_entry_id:
+            # The tenant's own credential for its backend (BYOK) replaces our
+            # delegated token; it is decrypted only for this call.
+            from app.auth import vault
+
+            secret = await vault.reveal_secret(capability.tenant_id, capability.vault_entry_id)
+            if secret is None:
+                raise RuntimeError("the stored credential for this capability is missing")
+            headers = {capability.auth_header_name or "Authorization": secret}
+        tool = next((t for t in capability.tools if t.name == tool_name), None)
+        if tool is None or not tool.http:
+            # Registered before operations kept their routing: the old shape.
+            resp = await http_core.client().post(f"{base_url}/{tool_name}", json=args, headers=headers)
+            resp.raise_for_status()
+            return resp.json()
+        from app.registry.adapters.openapi_adapter import build_request
+
+        method, path, query, extra_headers, body = build_request(tool.http, args)
+        resp = await http_core.client().request(method, base_url + path, params=query, json=body,
+                                                headers={**extra_headers, **headers})
+        if 400 <= resp.status_code < 500:
+            from app.core.resilience import CallerError
+
+            raise CallerError(f"HTTP {resp.status_code} from {method} {path}: {resp.text[:500]}")
         resp.raise_for_status()
-        return resp.json()
+        if "json" in resp.headers.get("content-type", ""):
+            return resp.json()
+        return {"status_code": resp.status_code, "text": resp.text[:20_000]}
 
     if capability.kind == CapabilityKind.AGENT_CARD:
         import json

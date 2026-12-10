@@ -52,6 +52,7 @@ bypasses that substitution entirely (see `LlmAgent.canonical_instruction`).
 
 from __future__ import annotations
 
+import inspect
 from collections import deque
 from typing import Any, Callable
 
@@ -160,6 +161,34 @@ def _step_instruction(step: PlanStep, goal: str, capability_label: str) -> str:
     )
 
 
+def tool_for(fn: Callable):
+    """FunctionTool for a step function. A step whose arguments the model
+    chooses declares the real operation's JSON schema for `arguments`."""
+    from google.adk.tools import FunctionTool
+
+    schema = getattr(fn, "__model_args_schema__", None)
+    if schema is None:
+        return FunctionTool(fn)
+
+    class _ModelArgsTool(FunctionTool):
+        def _get_declaration(self):  # noqa: ANN202
+            from google.genai import types
+
+            props: dict[str, Any] = {"arguments": schema}
+            required = ["arguments"]
+            sig = inspect.signature(fn)
+            if "confidence" in sig.parameters:
+                props["confidence"] = {"type": "number", "description": "0-1 estimate that this call is right"}
+                props["rationale"] = {"type": "string", "description": "one line on why"}
+                required.append("confidence")
+            return types.FunctionDeclaration(
+                name=self.name, description=self.description,
+                parameters_json_schema={"type": "object", "properties": props, "required": required},
+            )
+
+    return _ModelArgsTool(fn)
+
+
 def build_agent_tree(
     *,
     root_name: str,
@@ -204,11 +233,11 @@ def build_agent_tree(
             model=model,
             description=f"Runs approved step '{step.step_id}': {step.instruction}",
             instruction=_LiteralInstruction(text),
-            tools=[FunctionTool(step_tools[step.step_id])] + list(extra_tools or []),
+            tools=[tool_for(step_tools[step.step_id])] + list(extra_tools or []),
             **_llm_callbacks(),
         )
 
-    all_tools = [FunctionTool(step_tools[s.step_id]) for s in steps]
+    all_tools = [tool_for(step_tools[s.step_id]) for s in steps]
     pattern = runtime.pattern
 
     if pattern in (AgentPattern.SINGLE, AgentPattern.REACT):

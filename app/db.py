@@ -97,6 +97,8 @@ def _all_models() -> None:
     from app.sessions import models as _session_models  # noqa: F401
     from app.specs import store as _specs_store  # noqa: F401
     from app.tenancy import models as _tenancy_models  # noqa: F401
+    from app.auth import vault as _vault  # noqa: F401
+    from app.scheduling import models as _scheduling_models  # noqa: F401
 
 
 async def init_db() -> None:

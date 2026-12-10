@@ -157,6 +157,47 @@ async def list_specs_cached(tenant_id: str) -> list[AgentSpec]:
     return raw
 
 
+LIFECYCLE = ("active", "paused", "archived")
+
+
+async def lifecycle(tenant_id: str) -> dict[str, dict]:
+    """spec_id -> {status, version, updated_at, name} for every spec of the
+    tenant, paused and archived included (the control plane's view)."""
+    async with session_scope(tenant_id=tenant_id) as s:
+        rows = (await s.execute(select(AgentSpecRow).where(AgentSpecRow.tenant_id == tenant_id)
+                                .order_by(AgentSpecRow.updated_at.desc()))).scalars().all()
+        return {r.spec_id: {"status": r.status, "version": r.version, "name": r.name,
+                            "updated_at": r.updated_at, "spec": _spec(r.data)} for r in rows}
+
+
+async def get_status(spec_id: str, *, tenant_id: str) -> str | None:
+    async with session_scope(tenant_id=tenant_id) as s:
+        row = await s.get(AgentSpecRow, spec_id)
+        return row.status if row is not None and row.tenant_id == tenant_id else None
+
+
+async def set_status(spec_id: str, status: str, *, tenant_id: str) -> bool:
+    """active (routable, chat-able) | paused (kept, not runnable) | archived."""
+    if status not in LIFECYCLE:
+        raise ValueError(f"status must be one of {LIFECYCLE}")
+    async with session_scope(tenant_id=tenant_id) as s:
+        row = await s.get(AgentSpecRow, spec_id)
+        if row is None or row.tenant_id != tenant_id:
+            return False
+        row.status, row.updated_at = status, _now()
+    await cache.invalidate(spec_id, "spec")
+    await cache.invalidate(tenant_id, "specs")
+    return True
+
+
+async def list_versions(spec_id: str, *, tenant_id: str) -> list[AgentSpec]:
+    async with session_scope(tenant_id=tenant_id) as s:
+        rows = (await s.execute(select(AgentSpecVersionRow).where(
+            AgentSpecVersionRow.spec_id == spec_id, AgentSpecVersionRow.tenant_id == tenant_id)
+            .order_by(AgentSpecVersionRow.version.desc()))).scalars().all()
+        return [_spec(r.data) for r in rows]
+
+
 async def find_by_name(tenant_id: str, name: str, *, session: AsyncSession | None = None) -> AgentSpec | None:
     async def _find(s: AsyncSession) -> AgentSpec | None:
         stmt = select(AgentSpecRow).where(AgentSpecRow.tenant_id == tenant_id, AgentSpecRow.name == name)

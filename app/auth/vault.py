@@ -87,3 +87,52 @@ class InMemoryVault:
 
 
 vault = InMemoryVault()
+
+
+# --- Persistent secrets ------------------------------------------------------
+# Ciphertext only, one row per secret, tenant-isolated by row-level security
+# (migrations/sql/0009). Used for the credentials a tenant gives for its own
+# backends (an OpenAPI capability's API key), so they survive restarts and
+# are readable by every API and runner process.
+
+from datetime import datetime, timezone  # noqa: E402
+
+from sqlalchemy import DateTime, LargeBinary, String  # noqa: E402
+from sqlalchemy.orm import Mapped, mapped_column  # noqa: E402
+
+from app.db import Base  # noqa: E402
+
+
+class VaultSecretRow(Base):
+    __tablename__ = "vault_secrets"
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True)
+    kind: Mapped[str] = mapped_column(String(32), default="api_key")
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),
+                                                 default=lambda: datetime.now(timezone.utc))
+
+
+async def store_secret(tenant_id: str, secret: str, *, kind: VaultEntryKind = "api_key") -> str:
+    from app.core.ids import new_id
+    from app.db import session_scope
+
+    entry_id = new_id("vlt")
+    async with session_scope(tenant_id=tenant_id) as session:
+        session.add(VaultSecretRow(id=entry_id, tenant_id=tenant_id, kind=kind, ciphertext=encrypt(secret)))
+    return entry_id
+
+
+async def reveal_secret(owner_tenant_id: str, entry_id: str) -> str | None:
+    """The plaintext, for the one outbound call that needs it. Read as the
+    secret's OWNER: a tenant that was granted a marketplace capability calls
+    it with the owner's credential, the way any API consumer does, without
+    ever seeing it."""
+    from app.db import session_scope
+
+    async with session_scope(tenant_id=owner_tenant_id) as session:
+        row = await session.get(VaultSecretRow, entry_id)
+        if row is None or row.tenant_id != owner_tenant_id:
+            return None
+        return decrypt(row.ciphertext)

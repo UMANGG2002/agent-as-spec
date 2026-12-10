@@ -4,6 +4,7 @@ doc's "runs fully local" assumption."""
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from pydantic import model_validator
@@ -61,7 +62,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    environment: str = "local"  # local | test | staging | production
+    environment: str = "local"  # local | test | demo | staging | production
     service_role: str = "api"  # api | runner | relay -- which process this is
     log_level: str = "INFO"
     log_json: bool = False  # JSON lines in staging/production (forced on there)
@@ -162,6 +163,32 @@ class Settings(BaseSettings):
 
     # --- Security -----------------------------------------------------------
     allow_custom_callbacks: bool = False
+    # Most tools one agent may hold. Beyond ~20 the model's tool choice gets
+    # unreliable and the prompt expensive: split the work into several agents
+    # and let the router (spec_test_agent) pick between them.
+    max_tools_per_agent: int = 20
+    # The scheduler loop (app/scheduling) in every API process; due schedules
+    # are claimed atomically, so several replicas never fire one twice.
+    scheduler_enabled: bool = True
+    scheduler_interval_seconds: float = 15.0
+    # Built-in sample client backends and the demo seed (app/demo). Never in
+    # staging/production.
+    demo_enabled: bool = False
+    demo_seed: bool = False  # seed the demo workspaces at API start-up (needs demo_enabled)
+    # How this API is reached from itself (the demo seed registers the sample
+    # backends at this address) and from outside (MCP URLs shown in the console).
+    public_base_url: str = "http://127.0.0.1:8000"
+    # Hosted demo (environment=demo, e.g. on Vercel): the console's sign-in
+    # (/auth/dev-token) asks for this code, so a public URL is not an open
+    # door to your model key. Required in the demo profile.
+    demo_access_code: str = ""
+    # Serverless hosts (Vercel) may freeze the instance once a response is
+    # sent, so a turn must finish inside the request that started it:
+    # POST .../messages then waits for the run (events still stream).
+    inline_await: bool = False
+    # Shared secret for GET /v1/schedules/cron-tick (Vercel Cron sends it as
+    # "Authorization: Bearer <CRON_SECRET>"). Empty = endpoint disabled.
+    cron_secret: str = ""
     custom_callback_module_prefixes: list[str] = ["app.callbacks."]
     # HS256 with jwt_signing_key in local/test. Staging/production: RS256 or
     # ES256 with a key ring -- JWT_PRIVATE_KEYS_JSON='{"k2026a": "-----BEGIN..."}'
@@ -224,6 +251,20 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_profile(self) -> "Settings":
+        if self.demo_enabled and self.environment not in ("local", "test", "demo"):
+            raise ValueError("DEMO_ENABLED serves sample backends and is only allowed in local/test/demo")
+        if self.environment == "demo":
+            # A hosted, publicly reachable demo: not a production profile (the
+            # inline runner and the dev sign-in stay), but no open sign-in, no
+            # default signing key and no calls into private networks.
+            problems = []
+            if not self.demo_access_code:
+                problems.append("DEMO_ACCESS_CODE is required")
+            if self.jwt_algorithm.upper().startswith("HS") and self.jwt_signing_key in ("", "dev-only-change-me"):
+                problems.append("set JWT_SIGNING_KEY to a long random value")
+            if problems:
+                raise ValueError("unsafe demo configuration: " + "; ".join(problems))
+            return self
         if self.environment in ("local", "test"):
             # Loopback test workers are fine locally.
             if "outbound_allow_private_networks" not in self.model_fields_set:
@@ -285,4 +326,61 @@ class Settings(BaseSettings):
         return None
 
 
+def _apply_vercel_defaults(env: "os._Environ[str] | dict[str, str]" = os.environ) -> None:
+    """On Vercel (VERCEL=1) run the hosted-demo profile unless told otherwise.
+    Only fills variables that are unset, so anything in the project's
+    Environment Variables wins. Set VERCEL_PROFILE=off to skip all of it."""
+    if env.get("VERCEL") != "1" or env.get("VERCEL_PROFILE", "").lower() == "off":
+        return
+    host = env.get("VERCEL_PROJECT_PRODUCTION_URL") if env.get("VERCEL_ENV") == "production" else None
+    host = host or env.get("VERCEL_BRANCH_URL") or env.get("VERCEL_URL")
+    defaults = {
+        "ENVIRONMENT": "demo",
+        "RUNNER_MODE": "inline",
+        "INLINE_AWAIT": "true",
+        "SCHEDULER_ENABLED": "false",  # no long-lived loop; Vercel Cron calls /v1/schedules/cron-tick
+        "DEMO_ENABLED": "true",
+        "DEMO_SEED": "true",
+        # Without Postgres/Redis env vars the app still boots, but on a
+        # per-instance, throw-away store (the function's /tmp).
+        "DATABASE_URL": "sqlite+aiosqlite:////tmp/marketplace.db",
+        "REDIS_URL": "memory://",
+    }
+    if host:
+        defaults["PUBLIC_BASE_URL"] = f"https://{host}"
+    if not (env.get("GOOGLE_API_KEY") or env.get("LLM_API_KEY")):
+        defaults["SCRIPTED_MODEL_FOR_TESTS"] = "1"  # offline scripted model, no key needed
+    for key, value in defaults.items():
+        if not env.get(key):
+            env[key] = value
+    # Common hosted-Postgres/Redis env names (Neon, Upstash via the Vercel Marketplace).
+    if env["DATABASE_URL"].startswith("sqlite") and env.get("POSTGRES_URL"):
+        env["DATABASE_URL"] = env["POSTGRES_URL"]
+    if env["REDIS_URL"].startswith("memory") and (env.get("KV_URL") or env.get("REDIS_TLS_URL")):
+        env["REDIS_URL"] = env.get("KV_URL") or env["REDIS_TLS_URL"]
+    env["DATABASE_URL"] = asyncpg_url(env["DATABASE_URL"])
+
+
+def asyncpg_url(url: str) -> str:
+    """Turn a libpq-style URL (what Neon/Supabase/Vercel hand out:
+    postgres://...?sslmode=require&channel_binding=require) into one the
+    asyncpg driver accepts."""
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            url = "postgresql+asyncpg://" + url[len(prefix):]
+    if not url.startswith("postgresql+asyncpg://") or "?" not in url:
+        return url
+    from urllib.parse import parse_qsl, urlencode
+
+    base, query = url.split("?", 1)
+    params = []
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        if key == "sslmode":
+            params.append(("ssl", value))
+        elif key not in ("channel_binding", "options"):
+            params.append((key, value))
+    return base + ("?" + urlencode(params) if params else "")
+
+
+_apply_vercel_defaults()
 settings = Settings()

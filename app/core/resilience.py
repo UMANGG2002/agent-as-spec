@@ -39,6 +39,12 @@ class BulkheadFull(Exception):
     pass
 
 
+class CallerError(Exception):
+    """The endpoint answered, but rejected the request (HTTP 4xx): the
+    arguments were wrong, not the endpoint. Never opens a circuit and is
+    never retried."""
+
+
 @dataclass
 class CircuitBreaker:
     name: str
@@ -73,6 +79,9 @@ class CircuitBreaker:
         self.before()
         try:
             result = await fn()
+        except CallerError:
+            self._trial_inflight = False
+            raise
         except Exception:
             self.failure()
             raise

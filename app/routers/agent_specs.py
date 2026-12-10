@@ -130,6 +130,73 @@ async def approve_plan(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@router.get("/control-plane")
+async def control_plane(identity: IdentityContext = Depends(get_identity)) -> list[dict]:
+    """Every agent with its lifecycle state, newest first -- paused and
+    archived ones included (the runtime only ever sees active ones)."""
+    rows = await specs_store.lifecycle(identity.tenant_id)
+    return [{"spec_id": k, "status": v["status"], "version": v["version"], "name": v["name"],
+             "updated_at": v["updated_at"], "spec": v["spec"]} for k, v in rows.items()]
+
+
+class StatusBody(BaseModel):
+    status: str
+    reason: str = ""
+
+
+@router.post("/{spec_id}/status")
+async def change_status(spec_id: str, body: StatusBody, identity: IdentityContext = Depends(get_identity)) -> dict:
+    """Pause, resume or archive an agent. Paused/archived agents drop out of
+    the router and refuse new sessions and messages; their history stays."""
+    try:
+        found = await specs_store.set_status(spec_id, body.status, tenant_id=identity.tenant_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not found:
+        raise HTTPException(status_code=404, detail="agent spec not found")
+    await _audit(identity, "spec.status", spec_id, {"status": body.status, "reason": body.reason})
+    return {"spec_id": spec_id, "status": body.status}
+
+
+@router.get("/{spec_id}/versions", response_model=list[AgentSpec])
+async def versions(spec_id: str, identity: IdentityContext = Depends(get_identity)) -> list[AgentSpec]:
+    found = await specs_store.list_versions(spec_id, tenant_id=identity.tenant_id)
+    if not found:
+        raise HTTPException(status_code=404, detail="agent spec not found")
+    return found
+
+
+class RollbackBody(BaseModel):
+    version: int
+
+
+@router.post("/{spec_id}/rollback", response_model=AgentSpec)
+async def rollback(spec_id: str, body: RollbackBody, identity: IdentityContext = Depends(get_identity)) -> AgentSpec:
+    """Re-publish an earlier version as the newest one (v5 = copy of v2).
+    History stays append-only; sessions already pinned to a version keep it."""
+    from datetime import datetime, timezone
+
+    history = await specs_store.list_versions(spec_id, tenant_id=identity.tenant_id)
+    target = next((v for v in history if v.version == body.version), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="version not found")
+    restored = target.model_copy(update={"version": history[0].version + 1, "approved_by": identity.user_id,
+                                         "created_at": datetime.now(timezone.utc)})
+    await specs_store.save_spec(restored)
+    await _audit(identity, "spec.rollback", spec_id, {"restored_version": body.version,
+                                                      "new_version": restored.version})
+    return restored
+
+
+async def _audit(identity: IdentityContext, action: str, spec_id: str, details: dict) -> None:
+    from app.core import audit
+    from app.db import session_scope
+
+    async with session_scope(tenant_id=identity.tenant_id) as session:
+        audit.record(session, tenant_id=identity.tenant_id, actor=identity.user_id, action=action,
+                     resource_type="agent_spec", resource_id=spec_id, details=details)
+
+
 @router.get("", response_model=list[AgentSpec])
 async def list_agent_specs(identity: IdentityContext = Depends(get_identity)) -> list[AgentSpec]:
     return await specs_store.list_specs_cached(identity.tenant_id)

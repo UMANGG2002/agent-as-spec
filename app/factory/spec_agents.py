@@ -208,7 +208,8 @@ def _step_tool_function(
             "reasons": decision.reasons, "channel": channel, "message": hint,
         }
 
-    async def _execute(self_confidence: float | None, rationale: str, tool_context) -> dict[str, Any]:
+    async def _execute(self_confidence: float | None, rationale: str, tool_context,
+                       model_args: dict[str, Any] | None = None) -> dict[str, Any]:
         from app.db import session_scope
         from app.guardrails import policy as guardrail_policy_mod
         from app.guardrails.plugin import guardrail_engine
@@ -248,7 +249,10 @@ def _step_tool_function(
                 "ok": False,
                 "error": f"capability '{capability.id}' has no tool named '{tool_name}'",
             }
-        args = dict(step.arguments) if step.arguments else {"instruction": step.instruction}
+        if step.argument_mode == "model":
+            args = {**(model_args or {}), **step.arguments}  # pinned values always win
+        else:
+            args = dict(step.arguments) if step.arguments else {"instruction": step.instruction}
 
         policy = resolve_policy(
             tenant_id=identity.tenant_id,
@@ -313,7 +317,22 @@ def _step_tool_function(
             out["approval_id"] = approval_id
         return out
 
+    model_args = step.argument_mode == "model"
+    confidence_doc = ""
     if tp.needs_self_report(policy_cfg, step, capability):
+        confidence_doc = (
+            " Pass `confidence`: your honest estimate (0-1) that running this step now, with what you have "
+            "seen so far, is the right action -- low if inputs look wrong, an earlier step failed or "
+            "returned something unexpected. Add a one-line `rationale`. Low confidence pauses for human approval."
+        )
+    if tp.needs_self_report(policy_cfg, step, capability) and model_args:
+        async def _run_step(arguments: dict, confidence: float, rationale: str = "",
+                            tool_context=None) -> dict[str, Any]:
+            return await _execute(confidence, rationale, tool_context, arguments)
+    elif model_args:
+        async def _run_step(arguments: dict, tool_context=None) -> dict[str, Any]:
+            return await _execute(None, "", tool_context, arguments)
+    elif tp.needs_self_report(policy_cfg, step, capability):
         async def _run_step(confidence: float, rationale: str = "", tool_context=None) -> dict[str, Any]:
             return await _execute(confidence, rationale, tool_context)
 
@@ -329,11 +348,40 @@ def _step_tool_function(
         confidence_doc = ""
 
     _run_step.__name__ = f"step_{_safe_identifier(step.step_id, fallback='step')}"
-    _run_step.__doc__ = (
-        f"Run the approved step '{step.step_id}' (capability: {capability_label}). "
-        f"Fixed instruction, not model-editable: {step.instruction}" + confidence_doc
-    )
+    if model_args:
+        tool_schema = _tool_schema(step, capability)
+        pinned = f" Pinned (always used): {sorted(step.arguments)}." if step.arguments else ""
+        _run_step.__doc__ = (
+            f"Approved step '{step.step_id}' (capability: {capability_label}). {step.instruction} "
+            f"Put the call's arguments in `arguments`, taken from the conversation; never invent ids.{pinned}"
+            + confidence_doc
+        )
+        # Read by agent_patterns.tool_for(): the real operation's schema replaces
+        # the bare `arguments: dict` in what the model sees.
+        _run_step.__model_args_schema__ = {
+            k: v for k, v in tool_schema.items() if k in ("type", "properties", "required")
+        } or {"type": "object", "properties": {}}
+    else:
+        _run_step.__doc__ = (
+            f"Run the approved step '{step.step_id}' (capability: {capability_label}). "
+            f"Fixed instruction, not model-editable: {step.instruction}" + confidence_doc
+        )
     return _run_step
+
+
+def _tool_schema(step: PlanStep, capability: Capability | None) -> dict[str, Any]:
+    if capability is None or not capability.tools:
+        return {"type": "object", "properties": {}}
+    name = step.tool_name or capability.tools[0].name
+    tool = next((t for t in capability.tools if t.name == name), None)
+    schema = dict(tool.input_schema or {}) if tool else {}
+    if step.arguments and schema.get("properties"):
+        # Pinned arguments are not the model's to choose.
+        schema["properties"] = {k: v for k, v in schema["properties"].items() if k not in step.arguments}
+        schema["required"] = [r for r in schema.get("required", []) if r not in step.arguments]
+    schema.setdefault("type", "object")
+    schema.setdefault("properties", {})
+    return schema
 
 
 def build_spec_instruction(goal: str, steps: list[PlanStep], capabilities: dict[str, Capability]) -> str:
@@ -357,7 +405,8 @@ def build_spec_instruction(goal: str, steps: list[PlanStep], capabilities: dict[
         deps = f" (after: {', '.join(step.depends_on)})" if step.depends_on else ""
         cap = capabilities.get(step.capability_id)
         cap_label = cap.name if cap else step.capability_id
-        step_lines.append(f"- {step.step_id}: {cap_label} -- {step.instruction}{deps}")
+        who = " [you choose the arguments from the conversation]" if step.argument_mode == "model" else ""
+        step_lines.append(f"- {step.step_id}: {cap_label} -- {step.instruction}{deps}{who}")
 
     return (
         f"You are the approved, compiled agent for: {goal}\n\n"

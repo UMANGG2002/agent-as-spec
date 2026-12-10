@@ -94,6 +94,9 @@ async def create_session(identity: IdentityContext, spec_id: str) -> dict:
     spec = await specs_store.get_spec_cached(spec_id, tenant_id=identity.tenant_id)
     if spec is None or spec.tenant_id != identity.tenant_id:
         raise NotFound("agent spec not found")
+    status = await specs_store.get_status(spec_id, tenant_id=identity.tenant_id)
+    if status not in (None, "active"):
+        raise Rejected(409, f"this agent is {status}; resume it to start new conversations")
     from app.sessions.agent_cache import app_name
 
     session_id = new_id("ses")
@@ -156,6 +159,12 @@ async def send_message(
     idempotency_key: str | None = None,
 ) -> dict:
     row = await _owned_session(identity, session_id)
+    from app.sessions.agent_cache import ROUTER_ID
+
+    if row.spec_id != ROUTER_ID:
+        status = await specs_store.get_status(row.spec_id, tenant_id=identity.tenant_id)
+        if status not in (None, "active"):
+            raise Rejected(409, f"this agent is {status}; resume it to continue")
     confirmations = confirmations or []
     if not text and not confirmations:
         raise Rejected(400, "a message needs text or at least one confirmation")
@@ -195,7 +204,12 @@ async def send_message(
     if settings.runner_mode == "inline":
         from app.sessions.runner import run_inline
 
-        asyncio.get_running_loop().create_task(run_inline(job))
+        if settings.inline_await:
+            # Serverless: the instance may freeze once we respond, so finish
+            # the turn first. Its events are already on the stream.
+            await run_inline(job)
+        else:
+            asyncio.get_running_loop().create_task(run_inline(job))
     else:
         await queue.enqueue(job)
     return {"invocation_id": invocation_id, "session_id": session_id, "status": "queued",

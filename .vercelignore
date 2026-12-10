@@ -1,0 +1,21 @@
+# Never upload local secrets or state to Vercel.
+.env
+.env.*
+!.env.example
+env
+*.db
+*.db-journal
+.data/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.adk/
+**/.adk/
+# Not needed at runtime.
+tests/
+docs/
+deploy/
+agent-as-spec/
+docker-compose*.yml
+Dockerfile

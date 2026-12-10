@@ -28,6 +28,7 @@ class DevTokenRequest(BaseModel):
     brand_id: str = Field(default="default", max_length=64)
     user_id: str = Field(min_length=1, max_length=128)
     scopes: list[str] = ["*"]
+    access_code: str = Field(default="", max_length=256)  # hosted demo (DEMO_ACCESS_CODE)
 
 
 class TokenResponse(BaseModel):
@@ -39,6 +40,11 @@ class TokenResponse(BaseModel):
 async def issue_dev_token(body: DevTokenRequest) -> TokenResponse:
     if settings.is_production_like:
         raise HTTPException(status_code=404, detail="not found")
+    if settings.demo_access_code:
+        import hmac
+
+        if not hmac.compare_digest(body.access_code.encode(), settings.demo_access_code.encode()):
+            raise HTTPException(status_code=401, detail="access code required")
     identity = IdentityContext(
         tenant_id=body.tenant_id, brand_id=body.brand_id, user_id=body.user_id, scopes=tuple(body.scopes)
     )

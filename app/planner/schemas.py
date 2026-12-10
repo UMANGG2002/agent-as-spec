@@ -7,7 +7,7 @@ section."""
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -33,6 +33,12 @@ class PlanStep(BaseModel):
     # Empty keeps the original behavior of sending {"instruction": ...},
     # which free-text tools accept; typed tools (e.g. add(a, b)) need these.
     arguments: dict[str, Any] = Field(default_factory=dict, description="Fixed arguments for the tool call")
+    # "fixed" (default): `arguments` are the call, exactly as approved.
+    # "model": the model fills the tool's arguments from the conversation, within
+    # the tool's own JSON schema; any key in `arguments` is pinned and always
+    # overrides what the model sent. The spec's tool policy sees the final
+    # arguments (`args.<name>` facts), so rules can gate model-chosen values.
+    argument_mode: Literal["fixed", "model"] = Field(default="fixed", description="fixed | model")
     required_scopes: list[str] = Field(default_factory=list)
     guardrail_policy_id: str = "default"
     depends_on: list[str] = Field(default_factory=list)

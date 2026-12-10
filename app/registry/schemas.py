@@ -15,6 +15,7 @@ class CapabilityKind(str, Enum):
     MCP = "mcp"
     AGENT_CARD = "agent_card"
     OPENAPI = "openapi"
+    KNOWLEDGE = "knowledge"  # the tenant's own document store, searchable as a tool (RAG)
 
 
 class Visibility(str, Enum):
@@ -37,6 +38,12 @@ class ToolSchema(BaseModel):
         "enforces an idempotency key before dispatch -- see guardrails/policy.py's ApprovalRule note "
         "and runtime/cache.py's idempotency_key().",
     )
+    # OpenAPI operations only: how to turn the tool's arguments into the real
+    # HTTP request -- {"method", "path", "params": {name: "path"|"query"|"header"},
+    # "body": [argument names sent as the JSON body], "body_arg": name of an
+    # argument holding the whole body, if not flattened}. None on tools
+    # registered before this existed: they keep the old POST /{operationId}.
+    http: dict[str, Any] | None = None
 
 
 class EndpointRef(BaseModel):

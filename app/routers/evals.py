@@ -66,7 +66,7 @@ class SetBody(BaseModel):
 
 
 class GenerateBody(BaseModel):
-    set_id: str = "synthetic"
+    set_id: str | None = None  # default: "synthetic-<tenant>" (set ids are global)
     spec_ids: list[str] | None = None
     include_router: bool = True
 
@@ -101,7 +101,10 @@ async def put_set(set_id: str, body: SetBody, identity: IdentityContext = Depend
         raise HTTPException(422, "duplicate case_id")
     s = EvalSet(set_id=set_id, tenant_id=identity.tenant_id, name=body.name, description=body.description,
                 kind=body.kind, cases=body.cases)  # type: ignore[arg-type]
-    return await store.save_set(s)
+    try:
+        return await store.save_set(s)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/sets/{set_id}")
@@ -124,7 +127,10 @@ async def import_jsonl(set_id: str, request: Request, identity: IdentityContext 
         parsed = golden.load_jsonl((await request.body()).decode(), tenant_id=identity.tenant_id, set_id=set_id)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    s = await golden.add_cases(identity.tenant_id, set_id, parsed.cases)
+    try:
+        s = await golden.add_cases(identity.tenant_id, set_id, parsed.cases)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return {"set_id": s.set_id, "version": s.version, "n_cases": len(s.cases)}
 
 
@@ -145,8 +151,12 @@ async def generate(body: GenerateBody, identity: IdentityContext = Depends(get_i
         specs = [s for s in specs if s.spec_id in set(body.spec_ids)]
     if not specs:
         raise HTTPException(404, "no approved specs to generate cases from")
-    s = await store.save_set(generator.generate_set(identity.tenant_id, specs, set_id=body.set_id,
-                                                    include_router=body.include_router))
+    try:
+        s = await store.save_set(generator.generate_set(identity.tenant_id, specs,
+                                                        set_id=body.set_id or f"synthetic-{identity.tenant_id}",
+                                                        include_router=body.include_router))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return {"set_id": s.set_id, "version": s.version, "n_cases": len(s.cases)}
 
 
@@ -156,6 +166,8 @@ async def promote(set_id: str, body: PromoteBody, identity: IdentityContext = De
         case = await golden.promote_session(identity.tenant_id, body.session_id, case_id=body.case_id, set_id=set_id)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return case
 
 

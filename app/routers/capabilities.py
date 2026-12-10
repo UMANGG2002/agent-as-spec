@@ -37,9 +37,15 @@ class RegisterMcpRequest(BaseModel):
 
 class RegisterOpenApiRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
-    spec: dict[str, Any]
-    base_url: str
+    # Either the spec itself or where to download it from.
+    spec: dict[str, Any] | None = None
+    spec_url: str | None = Field(default=None, max_length=2000)
+    # Defaults to the spec's first `servers` entry (resolved against spec_url).
+    base_url: str | None = Field(default=None, max_length=2000)
     auth_header_name: str = "Authorization"
+    # Optional credential for the backend, e.g. "Bearer sk-..." or a raw API
+    # key. Stored encrypted in the vault; never returned by any endpoint.
+    auth_value: str | None = Field(default=None, max_length=8000)
     required_scopes: list[str] = []
     visibility: Visibility = Visibility.PRIVATE
 
@@ -87,19 +93,39 @@ async def register_openapi(
 ) -> Capability:
     from app.core.http import UnsafeURL, check_url
 
+    spec = body.spec
     try:
-        await check_url(body.base_url)
+        if spec is None:
+            if not body.spec_url:
+                raise HTTPException(status_code=422, detail="give either 'spec' or 'spec_url'")
+            spec = await openapi_adapter.fetch_spec(body.spec_url)
+        base_url = body.base_url or openapi_adapter.base_url_for(spec, body.spec_url)
+        if not base_url:
+            raise HTTPException(status_code=422, detail="the spec has no absolute server address; give 'base_url'")
+        await check_url(base_url)
     except UnsafeURL as exc:
         raise HTTPException(status_code=400, detail=f"endpoint refused: {exc}") from exc
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a bad URL or document is the caller's input
+        raise HTTPException(status_code=422, detail=f"could not read the spec: {exc}") from exc
+    vault_entry_id = None
+    if body.auth_value:
+        from app.auth import vault
+
+        vault_entry_id = await vault.store_secret(identity.tenant_id, body.auth_value)
     capability = openapi_adapter.capability_from_openapi(
-        body.spec,
+        spec,
         tenant_id=identity.tenant_id,
         name=body.name,
-        base_url=body.base_url,
+        base_url=base_url,
         auth_header_name=body.auth_header_name,
+        vault_entry_id=vault_entry_id,
         required_scopes=body.required_scopes,
         visibility=body.visibility,
     )
+    if not capability.tools:
+        raise HTTPException(status_code=422, detail="the spec has no operations")
     await registry_store.save(session, capability)
     _audit_registration(session, identity, capability)
     await session.commit()

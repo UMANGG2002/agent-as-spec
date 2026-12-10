@@ -28,6 +28,7 @@ settings.redis_url = os.environ.get("REDIS_URL", "memory://") if os.environ.get(
     "redis://") else "memory://"
 settings.default_tenant_tier = "internal"  # rate limits are tested explicitly, not by accident
 settings.runner_mode = "inline"
+settings.scheduler_enabled = False  # tests drive app.scheduling.service.tick() themselves
 settings.memory_backend = "mock"
 
 from app.db import Base, SessionLocal, engine  # noqa: E402
