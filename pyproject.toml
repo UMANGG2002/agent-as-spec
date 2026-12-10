@@ -25,7 +25,7 @@ dependencies = [
     "google-adk[mcp]>=2.12.0",
     # Model gateway (LLM_BASE_URL + LLM_API_KEY) goes through ADK's LiteLlm,
     # which imports litellm lazily -- without it every turn fails on Vercel.
-    "litellm>=1.106",
+    "litellm>=1.105.1",
     "fastmcp>=2.0",
     "pyyaml>=6.0",
     "jsonschema>=4.0",
