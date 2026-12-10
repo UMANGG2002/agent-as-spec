@@ -23,6 +23,9 @@ dependencies = [
     # The agent runtime itself, MCP client and the in-memory OpenAPI->MCP
     # bridge. Base dependencies so a plain install (Vercel, pip) runs the app.
     "google-adk[mcp]>=2.12.0",
+    # Model gateway (LLM_BASE_URL + LLM_API_KEY) goes through ADK's LiteLlm,
+    # which imports litellm lazily -- without it every turn fails on Vercel.
+    "litellm>=1.106",
     "fastmcp>=2.0",
     "pyyaml>=6.0",
     "jsonschema>=4.0",
