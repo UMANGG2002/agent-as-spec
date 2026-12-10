@@ -40,18 +40,14 @@ def _detail_ok(expected: ExpectedToolCall, call: ToolCallRecord) -> str | None:
     return None
 
 
-def tool_trajectory(case: EvalCase, trace: Trace) -> MetricResult | None:
-    exp = case.expectations
-    if not exp.tool_calls:
-        return None
-    calls = trace.tool_calls
+def _check_path(expected: list, mode: str, calls: list) -> tuple[int, list[str]]:
+    """(matched, problems) for one expected path against the calls made."""
     problems: list[str] = []
     matched = 0
-    if exp.trajectory_mode == "exact":
-        if len(calls) != len(exp.tool_calls):
-            problems.append(f"expected {len(exp.tool_calls)} calls, saw {len(calls)}: "
-                            f"{[c.name for c in calls]}")
-        for e, c in zip(exp.tool_calls, calls):
+    if mode == "exact":
+        if len(calls) != len(expected):
+            problems.append(f"expected {len(expected)} calls, saw {len(calls)}: {[c.name for c in calls]}")
+        for e, c in zip(expected, calls):
             if _matches(e, c):
                 bad = _detail_ok(e, c)
                 matched += 0 if bad else 1
@@ -59,9 +55,9 @@ def tool_trajectory(case: EvalCase, trace: Trace) -> MetricResult | None:
                     problems.append(bad)
             else:
                 problems.append(f"expected {e.name}, saw {c.name}")
-    elif exp.trajectory_mode == "in_order":
+    elif mode == "in_order":
         pos = 0
-        for e in exp.tool_calls:
+        for e in expected:
             found = next((i for i in range(pos, len(calls)) if _matches(e, calls[i])), None)
             if found is None:
                 problems.append(f"missing (in order): {e.name}")
@@ -74,7 +70,7 @@ def tool_trajectory(case: EvalCase, trace: Trace) -> MetricResult | None:
             pos = found + 1
     else:  # any_order
         used: set[int] = set()
-        for e in exp.tool_calls:
+        for e in expected:
             found = next((i for i, c in enumerate(calls) if i not in used and _matches(e, c)), None)
             if found is None:
                 problems.append(f"missing: {e.name}")
@@ -85,9 +81,41 @@ def tool_trajectory(case: EvalCase, trace: Trace) -> MetricResult | None:
                 problems.append(bad)
             else:
                 matched += 1
-    score = matched / len(exp.tool_calls)
-    return MetricResult(name="tool_trajectory", score=score, passed=not problems,
+    return matched, problems
+
+
+def tool_trajectory(case: EvalCase, trace: Trace) -> MetricResult | None:
+    exp = case.expectations
+    if not exp.tool_calls:
+        return None
+    matched, problems = _check_path(exp.tool_calls, exp.trajectory_mode, trace.tool_calls)
+    return MetricResult(name="tool_trajectory", score=matched / len(exp.tool_calls), passed=not problems,
                         detail="; ".join(problems) or f"{matched}/{len(exp.tool_calls)} expected calls ok")
+
+
+def turn_trajectory(case: EvalCase, trace: Trace) -> MetricResult | None:
+    """Per-turn checks: each turn's own calls and answer."""
+    turns = case.expectations.per_turn
+    if not turns:
+        return None
+    problems: list[str] = []
+    total = matched = 0
+    for i, t in enumerate(turns):
+        calls = [c for c in trace.tool_calls if c.turn == i]
+        if t.tool_calls:
+            m, p = _check_path(t.tool_calls, t.trajectory_mode, calls)
+            total += len(t.tool_calls)
+            matched += m
+            problems += [f"turn {i + 1}: {x}" for x in p]
+        answer = trace.answers_by_turn[i] if i < len(trace.answers_by_turn) else ""
+        for want in t.answer_contains:
+            total += 1
+            if want.lower() in answer.lower():
+                matched += 1
+            else:
+                problems.append(f"turn {i + 1}: answer lacks {want!r}")
+    return MetricResult(name="turn_trajectory", score=matched / total if total else 1.0, passed=not problems,
+                        detail="; ".join(problems) or f"{len(turns)} turn(s) ok")
 
 
 def trajectory_precision(case: EvalCase, trace: Trace) -> MetricResult | None:
@@ -169,7 +197,7 @@ def no_error(case: EvalCase, trace: Trace) -> MetricResult:
                         detail=trace.error or "ran without error")
 
 
-CHECKS = (no_error, outcome, tool_trajectory, trajectory_precision, forbidden_tools, transfers, answer, budget)
+CHECKS = (no_error, outcome, tool_trajectory, turn_trajectory, trajectory_precision, forbidden_tools, transfers, answer, budget)
 
 
 def run_checks(case: EvalCase, trace: Trace) -> list[MetricResult]:

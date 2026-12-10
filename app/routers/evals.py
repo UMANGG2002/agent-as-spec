@@ -84,6 +84,7 @@ class RunBody(BaseModel):
     tags: list[str] | None = None
     trigger: str = "manual"
     compare_to_baseline: bool = True
+    retries: int = Field(default=1, ge=0, le=3)  # re-run failures this many times to tell flaky from broken
 
 
 class PlannerRunBody(BaseModel):
@@ -194,7 +195,8 @@ async def run(set_id: str, body: RunBody, identity: IdentityContext = Depends(ge
     model = _model(body.model)
     report = await service.run_set(s, _eval_identity(identity), model=model,
                                    judge=judges.get_judge() if body.judge else None, trigger=body.trigger,
-                                   compare_to_baseline=body.compare_to_baseline, tags=body.tags)
+                                   compare_to_baseline=body.compare_to_baseline, tags=body.tags,
+                                   retries=body.retries)
     return report
 
 
@@ -471,3 +473,134 @@ async def approve_cases(spec_id: str, body: ApproveBody, identity: IdentityConte
     s = agent_dataset.approve(existing, body.cases, tenant_id=identity.tenant_id, spec=spec)
     s = await store.save_set(s, author=identity.user_id, note=body.note or f"approved {len(body.cases)} proposed case(s)")
     return {"set_id": s.set_id, "version": s.version, "n_cases": len(s.cases)}
+
+
+# -- failures: inbox, single-case re-run, accept actual, triage -------------------------
+
+
+class CaseRunBody(BaseModel):
+    model: str = "live"
+    judge: bool = False
+
+
+class AcceptBody(BaseModel):
+    run_id: str
+    keep_args: bool = True  # pin the arguments the agent actually used
+    note: str = ""
+
+
+class TriageBody(BaseModel):
+    quarantined: bool | None = None
+    quarantine_reason: str | None = None
+    known_issue: str | None = None
+
+
+def _call_view(c) -> dict:  # noqa: ANN001
+    return {"name": c.name.removeprefix("step_"), "step_id": c.step_id, "args": c.args, "status": c.status,
+            "ok": c.ok, "error": c.error, "turn": c.turn}
+
+
+@router.get("/failures")
+async def failures(spec_id: str | None = None, identity: IdentityContext = Depends(get_identity)):
+    """Every case failing in the latest run of each dataset, with its expected
+    and actual trajectory, grouped by failure kind in the console."""
+    out = []
+    for meta in await store.list_sets(identity.tenant_id, spec_id):
+        runs = await store.list_runs(identity.tenant_id, meta["set_id"], 1)
+        if not runs:
+            continue
+        run = await store.get_run(identity.tenant_id, runs[0]["run_id"])
+        cases = {c.case_id: c for c in ((await store.get_set(identity.tenant_id, meta["set_id"], run.set_version or None))
+                                        or await store.get_set(identity.tenant_id, meta["set_id"])).cases}
+        for r in run.results:
+            if r.passed and not r.flaky:
+                continue
+            case = cases.get(r.case_id)
+            failed = [m for m in r.metrics if not m.passed]
+            out.append({
+                "set_id": meta["set_id"], "set_name": meta["name"], "spec_id": meta.get("spec_id"),
+                "run_id": run.run_id, "run_at": runs[0]["created_at"], "set_version": run.set_version,
+                "case_id": r.case_id, "case_name": case.name if case else r.case_id,
+                "messages": case.messages if case else [], "state": "flaky" if r.passed else "failing",
+                "failure_kind": r.failure_kind or ("flaky" if r.passed else "other"),
+                "problems": [f"{m.name}: {m.detail}" for m in failed],
+                "quarantined": bool(case and case.quarantined), "known_issue": case.known_issue if case else "",
+                "expected": case.expectations.model_dump(mode="json") if case else None,
+                "actual": {"tool_calls": [_call_view(c) for c in r.trace.tool_calls], "outcome": r.trace.outcome,
+                           "final_text": r.trace.final_text, "error": r.trace.error},
+                "attempts": r.attempts})
+    return out
+
+
+@router.post("/sets/{set_id}/cases/{case_id}/run")
+async def run_one(set_id: str, case_id: str, body: CaseRunBody, identity: IdentityContext = Depends(get_identity)):
+    """Re-run one case now (not saved as a run) -- to check a fix or a flake."""
+    _can_run(identity)
+    s = await store.get_set(identity.tenant_id, set_id)
+    case = next((c for c in (s.cases if s else []) if c.case_id == case_id), None)
+    if case is None:
+        raise HTTPException(404, "case not found")
+    result = await service.eval_case(case, _eval_identity(identity), model=_model(body.model),
+                                     judge=judges.get_judge() if body.judge else None)
+    return {**result.model_dump(mode="json"), "actual": [_call_view(c) for c in result.trace.tool_calls]}
+
+
+@router.post("/sets/{set_id}/cases/{case_id}/accept-actual")
+async def accept_actual(set_id: str, case_id: str, body: AcceptBody, identity: IdentityContext = Depends(get_identity)):
+    """The agent was right and the case was wrong: rewrite the case's expected
+    trajectory (and outcome) from what the agent actually did in `run_id`."""
+    from app.evals.schemas import ExpectedToolCall
+
+    s = await store.get_set(identity.tenant_id, set_id)
+    run = await store.get_run(identity.tenant_id, body.run_id)
+    case = next((c for c in (s.cases if s else []) if c.case_id == case_id), None)
+    res = next((r for r in (run.results if run else []) if r.case_id == case_id), None)
+    if case is None or res is None:
+        raise HTTPException(404, "case or run result not found")
+    exp = case.expectations.model_copy(deep=True)
+    exp.tool_calls = [ExpectedToolCall(name=(c.step_id or c.name.removeprefix("step_")),
+                                       args_subset={k: v for k, v in c.args.items() if k not in ("confidence", "rationale")}
+                                       if body.keep_args else {}) for c in res.trace.tool_calls]
+    called = {e.name for e in exp.tool_calls}
+    exp.forbidden_tools = [f for f in exp.forbidden_tools if f.removeprefix("step_") not in called]
+    if exp.outcome != "any":
+        exp.outcome = res.trace.outcome if res.trace.outcome != "error" else exp.outcome  # type: ignore[assignment]
+    new = case.model_copy(update={"expectations": exp, "source": "golden" if case.source == "synthetic" else case.source,
+                                  "notes": (case.notes + " | " if case.notes else "") + f"expectations accepted from run {body.run_id}"})
+    s.cases = [new if c.case_id == case_id else c for c in s.cases]
+    s = await store.save_set(s, author=identity.user_id, note=body.note or f"accepted actual behaviour for {case_id}")
+    return {"set_id": s.set_id, "version": s.version, "case": new}
+
+
+@router.post("/sets/{set_id}/cases/{case_id}/triage")
+async def triage(set_id: str, case_id: str, body: TriageBody, identity: IdentityContext = Depends(get_identity)):
+    s = await store.get_set(identity.tenant_id, set_id)
+    case = next((c for c in (s.cases if s else []) if c.case_id == case_id), None)
+    if case is None:
+        raise HTTPException(404, "case not found")
+    patch = {k: v for k, v in body.model_dump().items() if v is not None}
+    new = case.model_copy(update=patch)
+    s.cases = [new if c.case_id == case_id else c for c in s.cases]
+    what = ("quarantined" if new.quarantined else "released from quarantine") if "quarantined" in patch else "triaged"
+    s = await store.save_set(s, author=identity.user_id, note=f"{what} {case_id}" + (f": {new.quarantine_reason}" if new.quarantine_reason and new.quarantined else ""))
+    return {"set_id": s.set_id, "version": s.version, "case": new}
+
+
+@router.get("/tools")
+async def tools_for_editor(spec_id: str | None = None, identity: IdentityContext = Depends(get_identity)):
+    """Tools a case can expect: one agent's steps, or (no spec_id) every
+    active agent's steps for router-level cases."""
+    from app.evals import agent_dataset
+    from app.specs import store as specs_store
+
+    specs = [await _agent(identity, spec_id)] if spec_id else await specs_store.list_specs(identity.tenant_id)
+    out = []
+    for spec in specs:
+        for st in spec.steps:
+            if st.kind.value == "human_approval":
+                continue
+            t = agent_dataset._tool_meta(spec, st)
+            out.append({"agent": spec.name, "spec_id": spec.spec_id, "step_id": st.step_id, "name": t["name"],
+                        "description": t["description"], "schema": t["schema"], "read_only": t["read_only"],
+                        "gated": st.step_id in spec.runtime.tool_policy.require_approval_before})
+    return out

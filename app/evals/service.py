@@ -40,6 +40,31 @@ async def _cleanup_approvals(identity: IdentityContext, since: datetime) -> None
             ApprovalRow.requested_at >= since))
 
 
+FAILURE_KINDS = (
+    ("no_error", "error"), ("forbidden_tools", "unexpected_tool"), ("outcome", "wrong_outcome"),
+    ("transfers", "wrong_routing"), ("turn_trajectory", "per_turn"), ("answer", "answer"), ("budget", "over_budget"),
+)
+
+
+def failure_kind(metrics: list) -> str | None:
+    """One label for why a case failed, so the inbox can group similar failures."""
+    failed = [m for m in metrics if not m.passed and m.hard]
+    if not failed:
+        return None
+    for m in failed:
+        if m.name == "tool_trajectory":
+            d = m.detail
+            if "arg " in d:
+                return "wrong_args"
+            if "missing" in d:
+                return "missing_tool"
+            if "expected" in d:
+                return "wrong_order"
+            return "wrong_trajectory"
+    names = {m.name for m in failed}
+    return next((kind for name, kind in FAILURE_KINDS if name in names), failed[0].name)
+
+
 def score_case(case: EvalCase, trace: Trace, judge_results: list) -> CaseResult:
     hard = metrics.run_checks(case, trace)
     all_metrics = hard + judge_results
@@ -49,7 +74,8 @@ def score_case(case: EvalCase, trace: Trace, judge_results: list) -> CaseResult:
     return CaseResult(case_id=case.case_id, passed=all(m.passed for m in hard), score=round(mean, 4),
                       hard_score=round(hard_score, 4),
                       judge_score=round(judge_score, 4) if judge_score is not None else None,
-                      metrics=all_metrics, trace=trace, tags=case.tags, error=trace.error)
+                      metrics=all_metrics, trace=trace, tags=case.tags, error=trace.error,
+                      quarantined=case.quarantined, failure_kind=failure_kind(hard))
 
 
 async def eval_case(case: EvalCase, identity: IdentityContext, *, model: Any = None, judge: judges.Judge | None = None,
@@ -59,10 +85,12 @@ async def eval_case(case: EvalCase, identity: IdentityContext, *, model: Any = N
     return score_case(case, trace, jr)
 
 
-def summarise(results: list[CaseResult]) -> RunSummary:
+def summarise(all_results: list[CaseResult]) -> RunSummary:
+    # Quarantined cases still run and are shown, but don't count.
+    results = [r for r in all_results if not r.quarantined]
     n = len(results)
     if not n:
-        return RunSummary()
+        return RunSummary(n_quarantined=len(all_results) - n)
     by_metric: dict[str, list[float]] = defaultdict(list)
     by_tag: dict[str, list[float]] = defaultdict(list)
     for r in results:
@@ -78,13 +106,14 @@ def summarise(results: list[CaseResult]) -> RunSummary:
         mean_tokens=round(sum(r.trace.tokens_in + r.trace.tokens_out for r in results) / n, 1),
         mean_latency_ms=round(sum(r.trace.latency_ms for r in results) / n, 1),
         by_metric={k: round(sum(v) / len(v), 4) for k, v in sorted(by_metric.items())},
-        by_tag={k: round(sum(v) / len(v), 4) for k, v in sorted(by_tag.items())})
+        by_tag={k: round(sum(v) / len(v), 4) for k, v in sorted(by_tag.items())},
+        n_quarantined=len(all_results) - n, n_flaky=sum(1 for r in results if r.flaky))
 
 
 async def run_set(eval_set: EvalSet, identity: IdentityContext, *, model: Any = None,
                   judge: judges.Judge | None = None, trigger: str = "manual", persist: bool = True,
                   compare_to_baseline: bool = True, concurrency: int | None = None,
-                  tags: list[str] | None = None) -> EvalRunReport:
+                  tags: list[str] | None = None, retries: int = 1) -> EvalRunReport:
     """Run every case (bounded concurrency), score, summarise, and compare with
     the set's baseline run. `model` is the AGENT model (scripted in CI, live
     otherwise); `judge` scores the rubrics (None skips them)."""
@@ -112,7 +141,18 @@ async def run_set(eval_set: EvalSet, identity: IdentityContext, *, model: Any = 
 
     async def run_group(items: list[tuple[int, EvalCase]]) -> None:
         for i, c in items:
-            done[i] = await one(c)
+            r = await one(c)
+            # A failure that passes on a retry is flaky, not broken: count it
+            # as passed but flag it, so the team sees it without being blocked.
+            attempt = 1
+            while not r.passed and attempt <= retries and not c.quarantined:
+                attempt += 1
+                again = await one(c)
+                if again.passed:
+                    r = again.model_copy(update={"flaky": True})
+                    break
+            r.attempts = attempt
+            done[i] = r
 
     await asyncio.gather(*(run_group(v) for k, v in groups.items() if k != "__router__"))
     await run_group(groups.get("__router__", []))

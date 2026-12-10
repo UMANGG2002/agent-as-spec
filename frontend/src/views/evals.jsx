@@ -24,6 +24,8 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { confirmDialog } from "@/components/confirm";
+import { CaseEditor } from "@/components/case-editor";
+import { FailuresPanel } from "@/components/failures";
 import { FileDrop } from "@/components/file-drop";
 import { Chip, EmptyState, Field, Meter, PageHeader, ease } from "@/components/common";
 import { useAction } from "@/hooks/use-action";
@@ -155,7 +157,8 @@ function RunDialog({ runId, onClose }) {
         <DialogHeader>
           <DialogTitle className="flex flex-wrap items-center gap-2 font-mono text-base">Run {runId}
             {r && <Badge variant="outline" className="font-sans">dataset v{r.set_version || "?"}</Badge>}
-            {s && <Badge variant={s.pass_rate >= 0.8 ? "success" : "warning"} className="font-sans">{pct(s.pass_rate)} passed</Badge>}</DialogTitle>
+            {s && <Badge variant={s.pass_rate >= 0.8 ? "success" : "warning"} className="font-sans">{pct(s.pass_rate)} passed</Badge>}
+            {s?.n_flaky > 0 && <Badge variant="warning" className="font-sans">{s.n_flaky} flaky</Badge>}{s?.n_quarantined > 0 && <Badge variant="secondary" className="font-sans">{s.n_quarantined} quarantined</Badge>}</DialogTitle>
           <DialogDescription>Per-case checks, the trajectory the agent actually took, and its answer.</DialogDescription>
         </DialogHeader>
         {!r ? <div className="space-y-2">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-12" />)}</div> : (
@@ -168,6 +171,7 @@ function RunDialog({ runId, onClose }) {
                   <CollapsibleTrigger className="hover:bg-muted/50 group flex w-full items-center gap-2.5 px-3 py-2.5 text-left">
                     {c.passed ? <CheckCircle2 className="text-success size-4" /> : <XCircle className="text-destructive size-4" />}
                     <span className="min-w-0 flex-1 truncate text-sm font-medium">{c.case_id}</span>
+                    {c.flaky && <Badge variant="warning">flaky</Badge>}{c.quarantined && <Badge variant="secondary">quarantined</Badge>}
                     <span className="text-muted-foreground text-xs tabular-nums">{pct(c.score)}</span>
                     <ChevronRight className="text-muted-foreground size-4 transition-transform group-data-[state=open]:rotate-90" />
                   </CollapsibleTrigger>
@@ -180,44 +184,6 @@ function RunDialog({ runId, onClose }) {
                 </Collapsible>
               </motion.div>))}
           </div></ScrollArea>)}
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-/* ------------------------------------------------------------ case editor */
-const BLANK = { name: "", target: { kind: "router" }, messages: ["…"], confirmation: "approve",
-  expectations: { tool_calls: [{ name: "tool_or_step_id", args_subset: {} }], trajectory_mode: "any_order", forbidden_tools: [], outcome: "any", answer_contains: [] },
-  rubrics: [], tags: [], source: "golden" };
-
-function CaseEditor({ open, onClose, setId, initial, spec }) {
-  const qc = useQueryClient();
-  const isNew = !initial;
-  const [id, setId_] = React.useState("");
-  const [text, setText] = React.useState("");
-  const [err, setErr] = React.useState(null);
-  React.useEffect(() => {
-    if (!open) return;
-    const base = initial || { ...BLANK, target: spec ? { kind: "spec", spec_id: spec } : { kind: "router" } };
-    const { case_id, ...rest } = base;
-    setId_(case_id || `case_${Date.now().toString(36)}`); setText(json(rest)); setErr(null);
-  }, [open, initial, spec]);
-  const [save, saving] = useAction(async () => {
-    let body; try { body = JSON.parse(text); } catch (e) { setErr(`Not valid JSON: ${e.message}`); return; }
-    const r = await api(`/v1/evals/sets/${encodeURIComponent(setId)}/cases/${encodeURIComponent(id)}`, { method: "PUT", body: { case: { ...body, case_id: id } } });
-    toast.success(isNew ? "Case added" : "Case saved", { description: `dataset is now v${r.version}` }); invalidate(qc); onClose();
-  });
-  return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-2xl">
-        <DialogHeader><DialogTitle>{isNew ? "Add a case" : "Edit case"}</DialogTitle>
-          <DialogDescription>Saving creates a new dataset version. An edited generated case becomes a created case, so regenerating never overwrites it.</DialogDescription></DialogHeader>
-        <Field label="Case id"><Input value={id} disabled={!isNew} onChange={(e) => setId_(e.target.value)} className="font-mono text-sm" /></Field>
-        <Field label="Case (JSON)" hint="messages, expectations.tool_calls (name, args_subset), trajectory_mode (exact | in_order | any_order), forbidden_tools, outcome, answer_contains, rubrics, tags.">
-          <Textarea value={text} onChange={(e) => { setText(e.target.value); setErr(null); }} className="h-80 font-mono text-xs" spellCheck={false} />
-        </Field>
-        {err && <p className="text-destructive text-xs">{err}</p>}
-        <DialogFooter><Button variant="outline" onClick={onClose}>Cancel</Button><Button onClick={save} disabled={saving}>{saving && <Loader2 className="animate-spin" />}Save case</Button></DialogFooter>
       </DialogContent>
     </Dialog>
   );
@@ -343,6 +309,8 @@ function CasesTab({ set, readOnly, onEdit, onDelete }) {
             <TableRow key={c.case_id} className="group align-top">
               <TableCell className="max-w-sm pl-4"><div className="font-medium">{c.name || c.case_id}</div><div className="text-muted-foreground line-clamp-2 text-xs whitespace-normal">{c.messages[0]}</div>
                 <div className="mt-1 flex flex-wrap gap-1"><Chip className="h-5 font-sans text-[10px]">{CAT_LABEL[catOf(c)] || "other"}</Chip>{c.tags.includes("real_data") && <Chip className="text-brand h-5 font-sans text-[10px]">real data</Chip>}
+                  {c.quarantined && <Badge variant="secondary" className="h-5 text-[10px]">quarantined</Badge>}{c.known_issue && <Badge variant="info" className="h-5 text-[10px]">{c.known_issue}</Badge>}
+                  {(e.per_turn || []).length > 0 && <Chip className="h-5 font-sans text-[10px]">{e.per_turn.length} turns checked</Chip>}
                   {c.confirmation !== "approve" && <Chip className="h-5 font-sans text-[10px]">approver: {c.confirmation.replace("_", " ")}</Chip>}</div></TableCell>
               <TableCell className="max-w-64 whitespace-normal"><Trajectory e={e} /></TableCell>
               <TableCell className="text-muted-foreground max-w-56 text-[11px] whitespace-normal">{[e.outcome !== "any" && `outcome ${e.outcome}`, e.answer_contains.length && `answer has “${e.answer_contains.join("”, “")}”`,
@@ -463,6 +431,15 @@ export default function Evals() {
   const [editing, setEditing] = React.useState(undefined);
   const [upload, setUpload] = React.useState(null);
   const [proposing, setProposing] = React.useState(false);
+  const [inbox, setInbox] = React.useState(false);
+  const failQ = useQuery({ queryKey: ["eval-failures"], queryFn: () => api("/v1/evals/failures") });
+  const nFail = (failQ.data || []).filter((f) => !f.quarantined).length;
+  const [editSet, setEditSet] = React.useState(null);
+  const openFailureCase = async (f) => {
+    const s = await api(`/v1/evals/sets/${encodeURIComponent(f.set_id)}`);
+    const c = s.cases.find((x) => x.case_id === f.case_id);
+    if (c) { setEditSet({ setId: f.set_id, spec: f.spec_id }); setEditing(c); }
+  };
   const [model, setModel] = React.useState(live ? "live" : "scripted");
   const [judge, setJudge] = React.useState(live);
 
@@ -484,7 +461,7 @@ export default function Evals() {
     try {
       const r = await api(`/v1/evals/sets/${encodeURIComponent(setId)}/runs`, { body: { model, judge, version: viewVersion || undefined } });
       toast[r.summary.pass_rate >= 0.8 ? "success" : "warning"](`Pass rate ${pct(r.summary.pass_rate)} on v${r.set_version}`, { id, description: null });
-      invalidate(qc); setTab("runs"); setRunView(r.run_id);
+      invalidate(qc); qc.invalidateQueries({ queryKey: ["eval-failures"] }); setTab(r.summary.pass_rate < 1 ? "failures" : "runs"); setRunView(r.run_id);
     } catch (e) { toast.dismiss(id); throw e; }
   });
   const [exportSet] = useAction(async () => {
@@ -501,7 +478,16 @@ export default function Evals() {
   return (
     <>
       <PageHeader title="Evaluations" description="Every agent has its own versioned dataset. Propose cases from the agent's tools, rules, your documents, real data and your own scenarios, approve them, then run and watch each case over time."
-        actions={<Button variant="outline" size="sm" onClick={() => setUpload("new")}><Upload />Upload a golden set</Button>} />
+        actions={<>
+          <Button variant={inbox ? "default" : "outline"} size="sm" onClick={() => setInbox((x) => !x)}><AlertTriangle />Failure inbox
+            {nFail > 0 && <motion.span key={nFail} initial={{ scale: 0.5 }} animate={{ scale: 1 }} className="bg-destructive ml-0.5 grid h-5 min-w-5 place-items-center rounded-full px-1 text-[10px] text-white">{nFail}</motion.span>}</Button>
+          <Button variant="outline" size="sm" onClick={() => setUpload("new")}><Upload />Upload a golden set</Button></>} />
+      <AnimatePresence initial={false}>{inbox && (
+        <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} transition={{ duration: 0.3, ease }} className="mb-6 overflow-hidden">
+          <Card className="gap-4"><CardHeader><CardTitle className="flex items-center gap-2"><AlertTriangle className="text-destructive size-4" />Failure inbox · all agents</CardTitle>
+            <CardDescription>Failing and flaky cases from the latest run of every dataset, grouped by why they failed. Decide per case: fix the agent, fix the case, or quarantine it.</CardDescription></CardHeader>
+            <CardContent><FailuresPanel onEdit={openFailureCase} /></CardContent></Card>
+        </motion.div>)}</AnimatePresence>
       <div className="grid gap-4 xl:grid-cols-[300px_minmax(0,1fr)]">
         <div className="space-y-4">
           <Card className="gap-2"><CardHeader><CardTitle className="flex items-center gap-2"><Bot className="size-4" />Agents</CardTitle></CardHeader>
@@ -560,7 +546,7 @@ export default function Evals() {
                 <AlertDescription><div className="flex flex-wrap items-center gap-2">Cases and coverage show this older version; running uses it too. <Button size="xs" variant="outline" onClick={() => setViewVersion(null)}>Back to latest</Button></div></AlertDescription></Alert>}
               <Tabs value={tab} onValueChange={setTab}>
                 <TabsList>{agent && <TabsTrigger value="coverage">Coverage</TabsTrigger>}<TabsTrigger value="cases">Cases</TabsTrigger>
-                  <TabsTrigger value="versions">Versions</TabsTrigger><TabsTrigger value="runs">Runs</TabsTrigger><TabsTrigger value="health">Case health</TabsTrigger></TabsList>
+                  <TabsTrigger value="failures">Failures</TabsTrigger><TabsTrigger value="versions">Versions</TabsTrigger><TabsTrigger value="runs">Runs</TabsTrigger><TabsTrigger value="health">Case health</TabsTrigger></TabsList>
               </Tabs>
               <AnimatePresence mode="wait" initial={false}>
                 <motion.div key={`${tab}-${setId}`} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }} transition={{ duration: 0.2, ease }}>
@@ -569,6 +555,7 @@ export default function Evals() {
                   {tab === "versions" && <VersionsTab setId={setId} meta={meta} onView={(v) => { setViewVersion(v); setTab(agent ? "coverage" : "cases"); }} onDiff={setDiffPair} />}
                   {tab === "runs" && <RunsTab setId={setId} onOpen={setRunView} />}
                   {tab === "health" && <HealthTab setId={setId} />}
+                  {tab === "failures" && <FailuresPanel setId={setId} onEdit={openFailureCase} />}
                 </motion.div>
               </AnimatePresence>
             </>
@@ -577,7 +564,8 @@ export default function Evals() {
       </div>
       <RunDialog runId={runView} onClose={() => setRunView(null)} />
       <DiffDialog setId={setId} pair={diffPair} onClose={() => setDiffPair(null)} />
-      <CaseEditor open={editing !== undefined} initial={editing || null} setId={setId} spec={agent?.spec_id} onClose={() => setEditing(undefined)} />
+      <CaseEditor open={editing !== undefined} initial={editing || null} setId={editSet?.setId || setId} spec={editSet ? editSet.spec : agent?.spec_id}
+        onClose={() => { setEditing(undefined); setEditSet(null); }} />
       <UploadDialog open={!!upload} setId={upload === "new" ? null : upload} onClose={() => setUpload(null)} />
       {agent && <ProposeDialog agent={agent} open={proposing} onClose={() => setProposing(false)} />}
     </>

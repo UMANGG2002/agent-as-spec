@@ -54,7 +54,7 @@ async def _load_app(case: EvalCase, identity: IdentityContext, capabilities: dic
     return await get_app(spec, capabilities, model=model), spec.runtime.max_llm_calls or 50
 
 
-def _absorb(trace: Trace, payload: dict, calls_by_id: dict[str, ToolCallRecord]) -> None:
+def _absorb(trace: Trace, payload: dict, calls_by_id: dict[str, ToolCallRecord], turn: int = 0) -> None:
     trace.n_events += 1
     if "usage" in payload:
         trace.llm_calls += 1
@@ -66,7 +66,7 @@ def _absorb(trace: Trace, payload: dict, calls_by_id: dict[str, ToolCallRecord])
         if call["name"] in ("transfer_to_agent", "adk_request_confirmation"):
             continue
         rec = ToolCallRecord(name=call["name"], agent=payload.get("author", ""),
-                             args=call["args"] if isinstance(call["args"], dict) else {})
+                             args=call["args"] if isinstance(call["args"], dict) else {}, turn=turn)
         trace.tool_calls.append(rec)
         if call.get("id"):
             calls_by_id[call["id"]] = rec
@@ -127,20 +127,21 @@ async def run_case(case: EvalCase, identity: IdentityContext, *, model: Any = No
             state = {"__identity__": identity_state(identity)}
             run_config = RunConfig(streaming_mode=StreamingMode.NONE, max_llm_calls=max(1, max_calls))
             calls_by_id: dict[str, ToolCallRecord] = {}
+            turn = 0
 
             async def _drive(message: types.Content) -> list[str]:
                 asked: list[str] = []
                 async for event in runner.run_async(user_id=uid, session_id=sid, new_message=message,
                                                     state_delta=state, run_config=run_config):
                     payload = serialize_event(event)
-                    _absorb(trace, payload, calls_by_id)
+                    _absorb(trace, payload, calls_by_id, turn)
                     asked += [c["id"] for c in payload.get("function_calls", [])
                               if c["name"] == "adk_request_confirmation" and c.get("id")]
                 return asked
 
             async def _all_turns() -> None:
-                nonlocal awaiting
-                for text in case.messages:
+                nonlocal awaiting, turn
+                for turn, text in enumerate(case.messages):
                     message = types.Content(role="user", parts=[types.Part(text=text)])
                     for _ in range(MAX_CONFIRM_ROUNDS):
                         asked = await _drive(message)

@@ -18,7 +18,7 @@ def compare(current: EvalRunReport, baseline: EvalRunReport | None, *,
     max_pass_rate_drop = settings.eval_gate_max_pass_rate_drop if max_pass_rate_drop is None else max_pass_rate_drop
     max_judge_drop = settings.eval_gate_max_judge_drop if max_judge_drop is None else max_judge_drop
     reg = Regression(baseline_run_id=baseline.run_id if baseline else None)
-    cur = {r.case_id: r for r in current.results}
+    cur = {r.case_id: r for r in current.results if not r.quarantined}
 
     if baseline is None:
         # No baseline yet: the gate is the absolute hard checks.
@@ -29,7 +29,7 @@ def compare(current: EvalRunReport, baseline: EvalRunReport | None, *,
             reg.reasons.append(f"no baseline yet and {len(failing)} case(s) fail: {sorted(failing)}")
         return reg
 
-    base = {r.case_id: r for r in baseline.results}
+    base = {r.case_id: r for r in baseline.results if not r.quarantined}
     for cid, r in cur.items():
         b = base.get(cid)
         if b is None:

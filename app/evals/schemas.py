@@ -32,6 +32,14 @@ class ExpectedToolCall(BaseModel):
     args_subset: dict[str, Any] = Field(default_factory=dict)
 
 
+class TurnExpectation(BaseModel):
+    """Checks for one user turn (index = position in EvalCase.messages)."""
+
+    tool_calls: list[ExpectedToolCall] = Field(default_factory=list)
+    trajectory_mode: TrajectoryMode = "in_order"
+    answer_contains: list[str] = Field(default_factory=list)
+
+
 class Expectations(BaseModel):
     """Everything checked in code. Leave a field empty to skip that check."""
 
@@ -47,6 +55,8 @@ class Expectations(BaseModel):
     max_tool_calls: int | None = None
     max_tokens: int | None = None
     max_latency_ms: int | None = None
+    # Optional per-turn checks for multi-turn cases; empty = whole-conversation checks only.
+    per_turn: list[TurnExpectation] = Field(default_factory=list)
 
 
 class EvalCase(BaseModel):
@@ -59,6 +69,11 @@ class EvalCase(BaseModel):
     rubrics: list[str] = Field(default_factory=list, description="rubric ids for the LLM judge; empty = none")
     tags: list[str] = Field(default_factory=list)
     source: Source = "golden"
+    # Triage: a quarantined case still runs but doesn't count toward the pass
+    # rate or the regression gate; known_issue links it to a ticket.
+    quarantined: bool = False
+    quarantine_reason: str = ""
+    known_issue: str = ""
     notes: str = ""
 
 
@@ -91,6 +106,7 @@ class ToolCallRecord(BaseModel):
     ok: bool | None = None
     output: Any = None
     error: str | None = None
+    turn: int = 0  # which user turn (index into EvalCase.messages) made this call
 
 
 class Trace(BaseModel):
@@ -120,11 +136,17 @@ class CaseResult(BaseModel):
     trace: Trace = Field(default_factory=Trace)
     tags: list[str] = Field(default_factory=list)
     error: str | None = None
+    quarantined: bool = False
+    flaky: bool = False  # failed first, passed on a retry
+    attempts: int = 1
+    failure_kind: str | None = None  # missing_tool | wrong_args | wrong_order | unexpected_tool | ...
 
 
 class RunSummary(BaseModel):
     n_cases: int = 0
     n_passed: int = 0
+    n_quarantined: int = 0
+    n_flaky: int = 0
     pass_rate: float = 0.0
     mean_score: float = 0.0
     mean_judge_score: float | None = None
