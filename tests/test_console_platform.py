@@ -135,7 +135,10 @@ async def test_mcp_gateway_lists_and_calls_and_is_tenant_scoped(session):
 # -- model-chosen arguments -------------------------------------------------------------
 
 class _ArgsLlm(BaseLlm):
-    """Calls one step tool with real arguments, then answers."""
+    """Calls one step tool with real arguments, then answers. The call is
+    made flat (matching what `tool_for()` now declares, and what real
+    models actually send for a multi-field tool) -- not nested under an
+    `arguments` wrapper key."""
 
     model: str = "scripted-args"
     tool: str = ""
@@ -151,7 +154,7 @@ class _ArgsLlm(BaseLlm):
         self.seen_schema.update(decl.parameters_json_schema or {})
         answered = any(p.function_response for c in llm_request.contents for p in (c.parts or []))
         part = types.Part(text="done") if answered else types.Part(
-            function_call=types.FunctionCall(name=self.tool, args={"arguments": self.arguments}))
+            function_call=types.FunctionCall(name=self.tool, args=dict(self.arguments)))
         yield LlmResponse(content=types.Content(role="model", parts=[part]))
 
 
@@ -191,7 +194,7 @@ async def test_model_chosen_arguments_reach_the_api(session):
     spec, cap = await _model_args_spec(session)
     llm = _ArgsLlm(tool="step_get_order", arguments={"order_id": "ORD-5003"})
     responses = await _run(spec, cap, llm)
-    assert llm.seen_schema["properties"]["arguments"]["properties"]["order_id"]["type"] == "string"
+    assert llm.seen_schema["properties"]["order_id"]["type"] == "string"
     assert responses[0]["ok"] and responses[0]["output"]["order_id"] == "ORD-5003"
 
 

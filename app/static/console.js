@@ -660,8 +660,17 @@ V.evals = async () => {
   const live = S.who.model === "live";
   return h`${head("Evaluations", "Test agents against golden and generated cases before and after every change: tool trajectories, routing, policy outcomes, answer checks, budgets and an optional LLM judge.",
     h`<button class="btn" data-act="evalgen">Generate cases from agents</button>`)}
-  <div class="grid g3"><div class="card"><div class="hd"><h2>Sets</h2></div><div class="list">${sets.length ? sets.map((s) => h`<div class="item" style="cursor:pointer;${cur && s.set_id === cur.set_id ? "background:var(--accent-soft)" : ""}" data-act="evalset" data-id="${s.set_id}">
+  <div class="grid g3"><div class="stack"><div class="card"><div class="hd"><h2>Sets</h2></div><div class="list">${sets.length ? sets.map((s) => h`<div class="item" style="cursor:pointer;${cur && s.set_id === cur.set_id ? "background:var(--accent-soft)" : ""}" data-act="evalset" data-id="${s.set_id}">
     <div class="row between"><b>${s.name}</b>${badge(s.kind)}</div><div class="small mut mono">${s.set_id} · v${s.version} · ${s.n_cases} cases</div></div>`) : empty("No sets yet", "Generate cases from your agents to start.")}</div></div>
+  <div class="card"><div class="hd"><h2>Upload golden dataset</h2></div><div class="bd"><form data-form="evalimport" class="stack">
+    <label class="drop" id="evaldrop"><input type="file" name="file" accept=".jsonl,.json,.txt" required>
+      <span class="ti">${icon("evals")}</span><b>Drop a JSONL file or click to choose</b><span class="tiny mut">One reviewed EvalCase per line -- the same format Export JSONL produces</span><span class="tiny" id="evalpicked"></span></label>
+    <label class="field"><span>Set id</span><input name="set_id" placeholder="e.g. drivehub-support-golden"></label>
+    <label class="field"><span>Name (new sets only)</span><input name="name" placeholder="DriveHub support, golden"></label>
+    <button class="btn primary">Upload and upsert cases</button>
+    <div class="hint">Creates the set if the id is new, or upserts matching cases (by <code>case_id</code>) into an existing one -- re-upload after editing a case to update it in place.</div>
+    <div class="hint">Cases can also come from a real run: in Playground, use "Save as eval case" on a session to draft one straight from its actual trace, then review and tighten it before it gates anything.</div>
+    <div class="hint">Sample to try: <a href="/ui/samples/drivehub_customer_support_golden.jsonl" download>DriveHub customer-support golden set (.jsonl, 6 cases)</a></div></form></div></div></div>
   <div class="span2 stack">${detail ? h`<div class="card"><div class="hd"><div class="grow"><h2>${detail.name}</h2><div class="small mut">${detail.description || ""}</div></div>
     <form data-form="evalrun" data-id="${detail.set_id}" class="row nowrap"><select name="model" style="width:auto"><option value="${live ? "live" : "scripted"}">${live ? "Live model" : "Scripted model"}</option>${live ? h`<option value="scripted">Scripted model</option>` : ""}</select>
       <label class="row small"><input type="checkbox" name="judge" ${live ? raw("checked") : raw("disabled")}> LLM judge</label><button class="btn primary">Run ${detail.cases.length} cases</button></form>
@@ -1093,6 +1102,15 @@ const FORM = {
     toast("Schedule created", "ok"); render();
   },
   evalrun: async (d, f) => { toast("Running… this can take a minute with a live model."); const r = await api(`/v1/evals/sets/${encodeURIComponent(f.dataset.id)}/runs`, { body: { model: d.model, judge: !!d.judge } }); toast(`Pass rate ${pct(r.summary.pass_rate)}`, r.summary.pass_rate >= 0.8 ? "ok" : ""); await render(); showEvalRun(r.run_id); },
+  evalimport: async (d, f) => {
+    const input = $('input[type="file"]', f), file = (input.files || [])[0]; if (!file) throw new Error("Choose a .jsonl file first.");
+    const text = await file.text();
+    const slug = (d.set_id || file.name.replace(/\.(jsonl|json|txt)$/i, "")).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
+    if (!slug) throw new Error("Could not derive a set id from that filename -- fill in the Set id field.");
+    const qs = d.name ? `?name=${encodeURIComponent(d.name)}` : "";
+    const r = await api(`/v1/evals/sets/${encodeURIComponent(slug)}/import${qs}`, { body: text, text: true });
+    toast(`${r.n_cases} case(s) in ${r.set_id} (v${r.version})`, "ok"); S.cache.evalSet = r.set_id; render();
+  },
   market: (d) => { S.cache.marketQ = d.q; render(); },
   kbsearch: (d) => { S.cache.kbQ = d.q; render(); },
   kbupload: async (d, f) => {

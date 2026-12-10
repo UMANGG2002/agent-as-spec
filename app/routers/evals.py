@@ -122,13 +122,18 @@ async def delete_set(set_id: str, identity: IdentityContext = Depends(get_identi
 
 
 @router.post("/sets/{set_id}/import")
-async def import_jsonl(set_id: str, request: Request, identity: IdentityContext = Depends(get_identity)):
+async def import_jsonl(set_id: str, request: Request, name: str | None = None,
+                       identity: IdentityContext = Depends(get_identity)):
+    """Body: JSONL, one EvalCase per line. `name` (query param) only takes
+    effect the first time a given set_id is created; it's ignored on a
+    later import into a set that already exists."""
     try:
-        parsed = golden.load_jsonl((await request.body()).decode(), tenant_id=identity.tenant_id, set_id=set_id)
+        parsed = golden.load_jsonl((await request.body()).decode(), tenant_id=identity.tenant_id, set_id=set_id,
+                                   name=name)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     try:
-        s = await golden.add_cases(identity.tenant_id, set_id, parsed.cases)
+        s = await golden.add_cases(identity.tenant_id, set_id, parsed.cases, name=name)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"set_id": s.set_id, "version": s.version, "n_cases": len(s.cases)}

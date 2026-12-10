@@ -327,6 +327,20 @@ async def _seed_evals(tenant: str) -> None:
     specs = await specs_store.list_specs(tenant)
     await eval_store.save_set(generator.generate_set(tenant, specs, set_id=f"{tenant}-synthetic", include_router=True))
 
+    # DriveHub additionally gets a reviewed golden set, seeded from the same
+    # sample file the console's "Upload golden dataset" hint links to --
+    # this is exactly what POST /v1/evals/sets/{set_id}/import does with that
+    # file, so the demo doesn't depend on anyone having clicked upload first.
+    if tenant == "drivehub":
+        from pathlib import Path
+
+        from app.evals import golden
+
+        path = Path(__file__).resolve().parent.parent / "static" / "samples" / "drivehub_customer_support_golden.jsonl"
+        name = "DriveHub customer support (golden)"
+        parsed = golden.load_jsonl(path.read_text(), tenant_id=tenant, set_id="drivehub-support-golden", name=name)
+        await golden.add_cases(tenant, "drivehub-support-golden", parsed.cases, name=name)
+
 
 async def _seed_schedule(tenant: str) -> None:
     from app.scheduling import service as scheduling
